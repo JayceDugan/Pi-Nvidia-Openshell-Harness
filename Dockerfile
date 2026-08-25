@@ -22,6 +22,21 @@ COPY policy.yaml /etc/openshell/policy.yaml
 
 # Configure pi to use the OpenShell local inference endpoint (https://inference.local)
 COPY pi-config/ /sandbox/.pi/agent/
+
+# Pre-install pi's npm extension packages, pinned to the versions declared in
+# pi-config/settings.json. pi checks <agentDir>/npm/node_modules/<pkg> at startup
+# and skips install when the version matches, so the sandbox never needs
+# registry.npmjs.org egress (policy.yaml grants it none).
+# To update a package: bump the pin in pi-config/settings.json AND here, then rebuild.
+RUN mkdir -p /sandbox/.pi/agent/npm \
+    && cd /sandbox/.pi/agent/npm \
+    && npm install --no-audit --no-fund \
+        pi-atelier@0.8.2 \
+        pi-mcp-adapter@2.27.0 \
+        pi-subagents@0.56.0 \
+        pi-web-access@0.24.2 \
+        pi-agent-browser-native@0.5.0
+
 RUN chown -R 998:998 /sandbox/.pi
 
 USER sandbox

@@ -2,11 +2,11 @@
   "defaultModel": "openshell/unsloth/Qwen3.8-27B-NVFP4",
   "defaultThinkingLevel": "medium",
   "packages": [
-    "npm:pi-atelier",
-    "npm:pi-mcp-adapter",
-    "npm:pi-subagents",
-    "npm:pi-web-access",
-    "npm:pi-agent-browser-native"
+    "npm:pi-atelier@0.8.2",
+    "npm:pi-mcp-adapter@2.27.0",
+    "npm:pi-subagents@0.56.0",
+    "npm:pi-web-access@0.24.2",
+    "npm:pi-agent-browser-native@0.5.0"
   ],
   "hideThinkingBlock": true
 }

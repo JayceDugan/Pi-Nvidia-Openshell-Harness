@@ -43,6 +43,11 @@ Pi is preconfigured via `pi-config/` (baked into the image at `/sandbox/.pi/agen
 - `models.json` registers provider `openshell` at `https://inference.local/v1`
   (openai-completions, placeholder apiKey, Qwen3.8-27B with qwen-chat-template thinking)
 - `settings.json` sets it as the default model, so bare `pi` works
+- The npm extension packages listed in `settings.json` are **pinned** and
+  pre-installed into `/sandbox/.pi/agent/npm/` at image build time (Dockerfile).
+  pi finds them at startup and never needs `registry.npmjs.org` egress — the
+  sandbox policy grants it none. To update a package, bump the pin in
+  `pi-config/settings.json` **and** the `Dockerfile` together, then rebuild.
 
 ```bash
 ./scripts/build.sh
