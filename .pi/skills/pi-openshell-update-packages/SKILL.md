@@ -41,7 +41,7 @@ cannot self-heal (see the guardrail in `pi-openshell-manage-packages`).
    ```
 6. Rebuild and recreate the sandbox:
    ```bash
-   ./scripts/build.sh
+   ./build.sh
    ./scripts/run_sandbox.sh
    ```
 7. Verify inside the sandbox. Done when each updated package's baked

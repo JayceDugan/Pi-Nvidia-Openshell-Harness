@@ -24,6 +24,14 @@ flags from `--help` rather than copying them.
 
 - `policy.yaml` and `pi-config/` are baked into the image (see Dockerfile).
   After editing either, rebuild with `./build.sh` before the change is live.
+  The gateway's docker driver can't see unqualified local image names
+  (`sandbox create` falls back to a registry pull and fails), so `build.sh`
+  tags the image both `local-openshell-pi:latest` and
+  `pi-sandbox.local/openshell-pi:latest`; sandbox scripts use the alias.
+- The browser's TLS is blanket-trusted (`ignoreHttpsErrors` in
+  `/sandbox/.agent-browser/config.json`) because the gateway proxy MITM-TLS
+  and the runtime CA can't be baked into the image. When the agent-browser
+  pin is bumped, switch to `caCert: /etc/openshell-tls/ca-bundle.pem`.
 - pi extensions are pinned and pre-installed at `/sandbox/.pi/agent/npm/`.
   Version pins live in both `pi-config/settings.json` and the Dockerfile;
   bump both together. Never whitelist `registry.npmjs.org` egress to fix an
@@ -33,6 +41,11 @@ flags from `--help` rather than copying them.
   with `--detach -- sleep infinity` and `sandbox upload` separately.
 - The uploader skips `.git`; upload it explicitly for git work: `sandbox
   upload <name> <proj>/.git /sandbox/<proj>`.
+- The agent's web browser (vercel-labs `agent-browser` + Playwright Chromium,
+  both baked into the image) may only reach hosts in the `browser:` policy in
+  `policy.yaml` — a per-host whitelist. Missing images/fonts/APIs on a rendered
+  page are missing whitelist entries, not a bug. Add hosts there and rebuild
+  (or `openshell sandbox ...` policy update), not the image pins.
 - Git push from the sandbox uses the real token via `--env GITHUB_TOKEN` + a
   credential helper (see README "Why the push token is a real env var"): the
   provider v2 proxy rewrites placeholders in Bearer/paths/queries but not in

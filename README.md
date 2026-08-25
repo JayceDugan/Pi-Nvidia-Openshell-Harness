@@ -69,7 +69,7 @@ Primary workflow — `scripts/pi-sandbox` (installed as `pis` by `setup.sh`):
 fresh sandbox per session, git round-trip, automatic cleanup:
 
 ```bash
-./scripts/build.sh                                   # after Dockerfile/policy changes
+./build.sh                                        # after Dockerfile/policy changes
 cd <project> && pis                                  # fresh sandbox for this project
 cd <project> && git pull                             # collect the agent's commits
 ```
@@ -137,3 +137,36 @@ Notes:
 - `openshell sandbox list` shows phase `Error` when the main process exits (e.g.
   Ctrl-C in the shell). The sandbox is kept by default; use `openshell sandbox
   start`, recreate, or `-- sleep infinity` as the main process.
+## Agent browser (vercel-labs/agent-browser)
+
+The image bundles the [agent-browser](https://github.com/vercel-labs/agent-browser)
+CLI (`/usr/bin/agent-browser`) and a headless Chromium it can drive
+(Playwright's build — Chrome for Testing has no Linux ARM64 build, and the
+image targets arm64). Inside the sandbox the agent can use it from the
+`pi-agent-browser-native` extension or raw bash:
+
+```bash
+agent-browser open https://example.com
+agent-browser snapshot          # accessibility tree with element refs
+agent-browser get title
+agent-browser close
+```
+
+Only hosts in the `browser:` policy of `policy.yaml` are reachable from the
+browser — a per-host whitelist. A page's subresources (fonts, images, JS) come
+from other hosts, so pages render only as far as the whitelist allows; add the
+hosts you need there, then `./build.sh` and recreate the sandbox.
+
+All sandbox egress is MITM-TLS-terminated by the gateway proxy, whose CA only
+exists at runtime (`/etc/openshell-tls`). The baked
+`/sandbox/.agent-browser/config.json` therefore sets `ignoreHttpsErrors`;
+`caCert` support to trust the gateway CA properly lands in agent-browser
+0.35.0 (see the Dockerfile comment for the follow-up).
+
+Verify inside a sandbox:
+
+```bash
+agent-browser open https://example.com && agent-browser get title
+# -> Example Domain
+```
+

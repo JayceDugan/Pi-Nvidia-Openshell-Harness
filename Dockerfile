@@ -46,7 +46,38 @@ RUN mkdir -p /sandbox/.pi/agent/npm \
         pi-web-access@0.24.2 \
         pi-agent-browser-native@0.5.0
 
-RUN chown -R 998:998 /sandbox/.pi
+# agent-browser (https://github.com/vercel-labs/agent-browser) — browser
+# automation CLI the pi agent can drive (used by the pi-agent-browser-native
+# extension and from raw bash), plus a browser for it to run.
+# `agent-browser install` downloads Chrome for Testing, which has no Linux
+# ARM64 build (the image targets arm64), so instead we download Playwright's
+# Chromium (arm64 builds exist, `--with-deps` installs its apt libraries) and
+# point agent-browser at it via /sandbox/.agent-browser/config.json
+# ("executablePath"; loaded for the sandbox user whose HOME is /sandbox).
+#
+# "ignoreHttpsErrors": every sandbox egress goes through the gateway's proxy,
+# which MITM-terminates TLS; Chromium must trust the gateway CA at runtime
+# (/etc/openshell-tls, not baked into the image). agent-browser only gained
+# private-CA import (caCert / --ca-cert / AGENT_BROWSER_CA_CERT) in the
+# unreleased 0.35.0, so on the released 0.34.0 we blanket-ignore cert errors
+# instead. Egress is still confined by the `browser:` host whitelist in
+# policy.yaml. Revisit: when bumping agent-browser, set "caCert" to
+# /etc/openshell-tls/ca-bundle.pem and drop "ignoreHttpsErrors".
+# To update: bump agent-browser@ and playwright@ together, then rebuild.
+RUN npm install -g agent-browser@0.34.0
+
+RUN apt-get update \
+    && PLAYWRIGHT_BROWSERS_PATH=/sandbox/.cache/ms-playwright \
+       npx -y playwright@1.62.1 install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    CHROME="$(find /sandbox/.cache/ms-playwright -type f -name chrome | head -n1)"; \
+    test -x "$CHROME"; \
+    mkdir -p /sandbox/.agent-browser; \
+    printf '{\n  "executablePath": "%s",\n  "ignoreHttpsErrors": true\n}\n' "$CHROME" > /sandbox/.agent-browser/config.json
+
+RUN chown -R 998:998 /sandbox/.pi /sandbox/.agent-browser /sandbox/.cache
 
 USER sandbox
 

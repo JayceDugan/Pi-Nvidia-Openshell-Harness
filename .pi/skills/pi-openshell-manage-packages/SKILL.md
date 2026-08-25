@@ -46,7 +46,7 @@ missing or drifted: fix the image build / pins per the steps below. The
 4. Add `<pkg>@<version>` to the Dockerfile preinstall block, same version.
 5. Rebuild and recreate the sandbox:
    ```bash
-   ./scripts/build.sh
+   ./build.sh
    ./scripts/run_sandbox.sh
    ```
 6. Verify inside the sandbox. Done when the package directory exists and pi
