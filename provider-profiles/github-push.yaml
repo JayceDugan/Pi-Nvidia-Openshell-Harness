@@ -1,0 +1,72 @@
+# Custom OpenShell provider profile: GitHub with push.
+#
+# Mirrors the built-in `github` profile (read-only GitHub API + git
+# clone/fetch over smart HTTP) and adds the git push data endpoint
+# (POST /**/git-receive-pack). Built-in profile IDs are reserved, so the
+# custom id is github-push.
+#
+#   openshell provider profile lint -f provider-profiles/github-push.yaml
+#   openshell provider profile import -f provider-profiles/github-push.yaml
+#   openshell provider create --name github-push --type github-push \
+#     --credential GITHUB_TOKEN="$(gh auth token)"
+#
+# The sandbox receives GITHUB_TOKEN as a placeholder; the sandbox proxy
+# resolves it against these endpoints at request time. Point the token at
+# a repo by configuring git in the sandbox:
+#   git config http.https://github.com/.extraheader "Authorization: Bearer $GITHUB_TOKEN"
+
+id: github-push
+display_name: GitHub (push)
+description: GitHub API (read-only) and Git operations including push
+category: source_control
+credentials:
+  - name: api_token
+    description: GitHub token
+    env_vars:
+      - GITHUB_TOKEN
+      - GH_TOKEN
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: api.github.com
+    port: 443
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+  - host: api.github.com
+    port: 443
+    protocol: graphql
+    access: read-only
+    enforcement: enforce
+    path: /graphql
+  - host: github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow:
+          method: GET
+          path: "**"
+      - allow:
+          method: HEAD
+          path: "**"
+      - allow:
+          method: OPTIONS
+          path: "**"
+      - allow:
+          # Git Smart HTTP reads: clone, fetch, pull
+          method: POST
+          path: /**/git-upload-pack
+      - allow:
+          # Git Smart HTTP writes: push
+          method: POST
+          path: /**/git-receive-pack
+binaries:
+  - /usr/bin/gh
+  - /usr/local/bin/gh
+  - /usr/bin/git
+  - /usr/local/bin/git
+discovery:
+  credentials:
+    - api_token

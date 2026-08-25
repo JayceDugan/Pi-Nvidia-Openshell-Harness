@@ -49,13 +49,55 @@ Pi is preconfigured via `pi-config/` (baked into the image at `/sandbox/.pi/agen
   sandbox policy grants it none. To update a package, bump the pin in
   `pi-config/settings.json` **and** the `Dockerfile` together, then rebuild.
 
+## Running pi in a sandbox
+
+Primary workflow — `scripts/pi-sandbox`: fresh sandbox per session, git
+round-trip, automatic cleanup:
+
 ```bash
-./scripts/build.sh
-./scripts/run_sandbox.sh                    # or: openshell sandbox create --name pi-sandbox --from local-openshell-pi:latest -- sleep infinity
-openshell sandbox connect pi-sandbox        # interactive pi inside
+./scripts/build.sh                                   # after Dockerfile/policy changes
+./scripts/pi-sandbox /path/to/project                # or run from inside the project
+cd <project> && git pull                             # collect the agent's commits
 ```
 
-Verify inside a sandbox:
+- Creates a one-shot sandbox with a dynamic name (`pi-<rand>`; names are
+  limited to 19 chars), uploads the project **including `.git`** (the
+  uploader skips `.git` otherwise, so it gets a second explicit upload), and
+  runs `pi` inside at `/sandbox/<project>`.
+- The agent commits and pushes from inside: the push rule is enabled in
+  `policy.yaml` (git smart HTTP `git-receive-pack`), and a credential helper
+  is preconfigured to use the token from your host `gh` login (injected with
+  `--env GITHUB_TOKEN`, so it never lands in the sandbox's git config).
+- On clean pi exit the sandbox is deleted. On abnormal exit (crash, Ctrl-C)
+  it is kept and the name is printed: `openshell sandbox connect <name>` to
+  continue, `openshell sandbox delete <name>` to discard.
+- To make it your default `pi` on the host:
+  `alias pi=~/Projects/pi-harness-nvidia-openshell/scripts/pi-sandbox`
+
+### Why the push token is a real env var, not a provider placeholder
+
+The clean OpenShell mechanism (provider v2: gateway holds the secret, the
+sandbox gets a placeholder, the proxy rewrites it) works for `gh`/API
+traffic — see `provider-profiles/github-push.yaml` (imported profile +
+`github-push` provider instance; placeholder resolution verified against
+`api.github.com`). But the proxy only rewrites placeholders in Bearer
+headers, URL paths, and queries — not inside base64-decoded Basic auth. Git
+over HTTPS can only authenticate via Basic, and GitHub's git endpoints
+reject `Authorization: Bearer`. So `git` pushes with the real token from
+`--env`; the egress policy still confines it (only `git`/`gh` may reach
+GitHub hosts). If the proxy ever rewrites Basic auth, the provider path
+becomes fully secret-free — this gap is worth an issue upstream.
+
+### Legacy: persistent named sandbox
+
+`./scripts/run_sandbox.sh /path/to/project` keeps a fixed-name sandbox
+(`pi-sandbox`) alive across sessions and uploads the project (without
+`.git`) to `/sandbox/<project>`. Round-trip work with
+`openshell sandbox upload/download <name> <path> <dest>` (`.gitignore`
+respected on upload; `download` extracts contents directly into the
+destination dir). Useful for scratch work that does not round-trip via git.
+
+Verify inside any sandbox (e.g. after `openshell sandbox connect`):
 
 ```bash
 curl https://inference.local/v1/chat/completions -H 'Content-Type: application/json' \
