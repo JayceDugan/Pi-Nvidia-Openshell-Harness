@@ -7,9 +7,10 @@ git clone <this-repo> && cd pi-harness-nvidia-openshell
 
 This is idempotent and re-runnable: it inits the `OpenShell` submodule, links
 the relevant OpenShell agent skills (`openshell-cli`, `generate-sandbox-policy`,
-`debug-openshell-cluster`, `debug-inference`) into `.agents/skills/`, and
-sanity-checks `openshell`/`docker`/`pi`. Restart pi after running it so the
-new skills are picked up.
+`debug-openshell-cluster`, `debug-inference`) into `.agents/skills/`,
+sanity-checks `openshell`/`docker`/`pi`, and asks whether to install the
+`pis` command (pi-in-sandbox wrapper, see below). Restart pi after running it
+so the new skills are picked up.
 
 # Nvidia Openshell Install
 
@@ -64,14 +65,23 @@ Pi is preconfigured via `pi-config/` (baked into the image at `/sandbox/.pi/agen
 
 ## Running pi in a sandbox
 
-Primary workflow — `scripts/pi-sandbox`: fresh sandbox per session, git
-round-trip, automatic cleanup:
+Primary workflow — `scripts/pi-sandbox` (installed as `pis` by `setup.sh`):
+fresh sandbox per session, git round-trip, automatic cleanup:
 
 ```bash
 ./scripts/build.sh                                   # after Dockerfile/policy changes
-./scripts/pi-sandbox /path/to/project                # or run from inside the project
+cd <project> && pis                                  # fresh sandbox for this project
 cd <project> && git pull                             # collect the agent's commits
 ```
+
+`pis` defaults to your current directory, so it works from anywhere: `cd`
+to a project, type `pis`, and the sandbox setup (create, upload, git config)
+happens automatically in the background before the pi TUI starts. The host
+`pi` binary is untouched. (`setup.sh` asks whether to install it; the
+installer drops a wrapper into a writable PATH dir, preferring
+`~/.local/bin`. Or manually:
+`ln -sf <repo>/scripts/pi-sandbox ~/.local/bin/pis`. `pi-sandbox /path` also
+accepts an explicit project dir.)
 
 - Creates a one-shot sandbox with an auto-generated name (recovered by
 diffing `sandbox list` before/after create), uploads the project
@@ -84,8 +94,6 @@ second explicit upload), and runs `pi` inside at `/sandbox/<project>`.
 - On clean pi exit the sandbox is deleted. On abnormal exit (crash, Ctrl-C)
   it is kept and the name is printed: `openshell sandbox connect <name>` to
   continue, `openshell sandbox delete <name>` to discard.
-- To make it your default `pi` on the host:
-  `alias pi=~/Projects/pi-harness-nvidia-openshell/scripts/pi-sandbox`
 
 ### Why the push token is a real env var, not a provider placeholder
 
