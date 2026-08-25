@@ -146,7 +146,7 @@ image targets arm64). Inside the sandbox the agent can use it from the
 `pi-agent-browser-native` extension or raw bash:
 
 ```bash
-agent-browser open https://example.com
+agent-browser open https://developer.mozilla.org
 agent-browser snapshot          # accessibility tree with element refs
 agent-browser get title
 agent-browser close
@@ -166,7 +166,6 @@ exists at runtime (`/etc/openshell-tls`). The baked
 Verify inside a sandbox:
 
 ```bash
-agent-browser open https://example.com && agent-browser get title
-# -> Example Domain
+agent-browser open https://developer.mozilla.org && agent-browser get title
 ```
 

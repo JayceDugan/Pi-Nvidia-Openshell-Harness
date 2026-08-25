@@ -226,14 +226,7 @@ network_policies:
   browser:
     name: browser
     endpoints:
-      - { host: example.com, port: 443 }
-      - { host: httpbin.org, port: 443 }
-      - { host: wikipedia.org, port: 443 }
-      - { host: en.wikipedia.org, port: 443 }
-      - { host: upload.wikimedia.org, port: 443 }
       - { host: developer.mozilla.org, port: 443 }
-      - { host: stackoverflow.com, port: 443 }
-      - { host: vercel.com, port: 443 }
     binaries:
       - { path: /usr/bin/agent-browser }
       - { path: /usr/lib/node_modules/agent-browser/bin/agent-browser-linux-arm64 }
