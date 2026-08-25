@@ -79,6 +79,27 @@ SANDBOX_CREATED=true
 openshell sandbox upload "$NAME" "$PROJECT_DIR" /sandbox
 openshell sandbox upload "$NAME" "$PROJECT_DIR/.git" "/sandbox/$PROJ"
 
+# Resolve the origin URL to an https form for the sandbox. SSH remotes cannot
+# be pushed from the sandbox (no egress to port 22, no SSH keys), so the
+# sandbox copy of origin is rewritten to https; the credential helper above
+# authenticates that with GITHUB_TOKEN. No token ever lands in git config.
+ORIGIN_URL="$(git -C "$PROJECT_DIR" remote get-url origin 2>/dev/null || true)"
+ORIGIN_HTTPS=""
+case "$ORIGIN_URL" in
+  git@*:*)
+    host="${ORIGIN_URL#git@}"; host="${host%%:*}"; path="${ORIGIN_URL#*:}"
+    ORIGIN_HTTPS="https://$host/$path" ;;
+  ssh://git@*)
+    rest="${ORIGIN_URL#ssh://git@}"; host="${rest%%/*}"; host="${host%%:*}"; path="${rest#*/}"
+    ORIGIN_HTTPS="https://$host/$path" ;;
+  https://*)
+    ORIGIN_HTTPS="$ORIGIN_URL" ;;
+esac
+REWRITE_ORIGIN=""
+if [ -n "$ORIGIN_URL" ] && [ "$ORIGIN_URL" != "$ORIGIN_HTTPS" ]; then
+  REWRITE_ORIGIN="git remote set-url origin '$ORIGIN_HTTPS'"
+fi
+
 # git identity + push credential (helper reads GITHUB_TOKEN at push time).
 openshell sandbox exec -n "$NAME" -- bash -lc "
   set -e
@@ -86,11 +107,15 @@ openshell sandbox exec -n "$NAME" -- bash -lc "
   git config user.name '$GIT_NAME'
   git config user.email '$GIT_EMAIL'
   git config credential.helper '!f() { echo username=x-access-token; echo \"password=\$GITHUB_TOKEN\"; }; f'
+  $REWRITE_ORIGIN
 "
 
-if ! git -C "$PROJECT_DIR" remote get-url origin >/dev/null 2>&1; then
+if [ -z "$ORIGIN_URL" ]; then
   echo "warning: no 'origin' remote — the agent cannot push, and the sandbox"
   echo "is deleted when pi exits. Work would be lost."
+elif [ "$ORIGIN_URL" != "$ORIGIN_HTTPS" ]; then
+  echo "origin is $ORIGIN_URL (SSH, not pushable from the sandbox);"
+  echo "the sandbox copy pushes via $ORIGIN_HTTPS instead."
 fi
 
 if [ -t 0 ]; then

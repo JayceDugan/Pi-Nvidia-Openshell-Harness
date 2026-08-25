@@ -91,6 +91,10 @@ second explicit upload), and runs `pi` inside at `/sandbox/<project>`.
   `policy.yaml` (git smart HTTP `git-receive-pack`), and a credential helper
   is preconfigured to use the token from your host `gh` login (injected with
   `--env GITHUB_TOKEN`, so it never lands in the sandbox's git config).
+- If your `origin` is an SSH URL (`git@github.com:...`), the **sandbox copy**
+  of origin is rewritten to the equivalent `https://` URL: SSH can't be pushed
+  from the sandbox (no egress to port 22, no keys), and the credential helper
+  only applies to HTTPS. Your host `origin` is untouched.
 - On clean pi exit the sandbox is deleted. On abnormal exit (crash, Ctrl-C)
   it is kept and the name is printed: `openshell sandbox connect <name>` to
   continue, `openshell sandbox delete <name>` to discard.
