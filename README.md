@@ -1,3 +1,16 @@
+## First-time setup
+
+```bash
+git clone <this-repo> && cd pi-harness-nvidia-openshell
+./scripts/setup.sh
+```
+
+This is idempotent and re-runnable: it inits the `OpenShell` submodule, links
+the relevant OpenShell agent skills (`openshell-cli`, `generate-sandbox-policy`,
+`debug-openshell-cluster`, `debug-inference`) into `.agents/skills/`, and
+sanity-checks `openshell`/`docker`/`pi`. Restart pi after running it so the
+new skills are picked up.
+
 # Nvidia Openshell Install
 
 Start or restart the local gateway with:
