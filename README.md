@@ -60,10 +60,10 @@ round-trip, automatic cleanup:
 cd <project> && git pull                             # collect the agent's commits
 ```
 
-- Creates a one-shot sandbox with a dynamic name (`pi-<rand>`; names are
-  limited to 19 chars), uploads the project **including `.git`** (the
-  uploader skips `.git` otherwise, so it gets a second explicit upload), and
-  runs `pi` inside at `/sandbox/<project>`.
+- Creates a one-shot sandbox with an auto-generated name (recovered by
+diffing `sandbox list` before/after create), uploads the project
+**including `.git`** (the uploader skips `.git` otherwise, so it gets a
+second explicit upload), and runs `pi` inside at `/sandbox/<project>`.
 - The agent commits and pushes from inside: the push rule is enabled in
   `policy.yaml` (git smart HTTP `git-receive-pack`), and a credential helper
   is preconfigured to use the token from your host `gh` login (injected with
