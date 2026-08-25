@@ -20,6 +20,10 @@ RUN npm install -g @earendil-works/pi-coding-agent
 # Copy sandbox policy
 COPY policy.yaml /etc/openshell/policy.yaml
 
+# Configure pi to use the OpenShell local inference endpoint (https://inference.local)
+COPY pi-config/ /sandbox/.pi/agent/
+RUN chown -R 998:998 /sandbox/.pi
+
 USER sandbox
 
 ENTRYPOINT ["/bin/bash"]
