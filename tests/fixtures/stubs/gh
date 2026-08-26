@@ -1,0 +1,25 @@
+#!/bin/bash
+# Test stub for gh. `auth token` => canned token (or $PIS_STUB_DIR/gh.token);
+# `auth status` fails if $PIS_STUB_DIR/fail.gh.auth exists.
+set -u
+log() {
+  local line="gh" a
+  for a in "$@"; do line="$line $(printf '%q' "$a")"; done
+  printf '%s\n' "$line" >> "$PIS_STUB_DIR/calls.log"
+}
+log "$@"
+
+if [ "${1:-}" = "--version" ]; then echo "gh version 9.9.9 (2026-01-01)"; exit 0; fi
+
+case "${1:-} ${2:-}" in
+  "auth token")
+    if [ -f "$PIS_STUB_DIR/gh.token" ]; then cat "$PIS_STUB_DIR/gh.token"; else echo "gh-token-123"; fi
+    exit 0 ;;
+  "auth status")
+    if [ -f "$PIS_STUB_DIR/fail.gh.auth" ]; then
+      echo "not logged in" >&2
+      exit 1
+    fi
+    echo "Logged in to github.com"; exit 0 ;;
+esac
+exit 0

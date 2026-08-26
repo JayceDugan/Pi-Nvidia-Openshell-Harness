@@ -1,0 +1,6 @@
+{
+  "name": "base",
+  "image": "pi-openshell-base-agent:latest",
+  "default_model": "openshell/unsloth/Qwen3.8-27B-NVFP4",
+  "description": "Reference pi coding agent (egress-restricted, local inference)"
+}

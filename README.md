@@ -1,139 +1,172 @@
-## First-time setup
+# Pi harness for NVIDIA OpenShell
+
+Turn-key pi agent harness: the [pi](https://pi.dev) coding agent runs inside
+egress-restricted OpenShell sandboxes, fully under local control — a local
+gateway, locally built agent images, and inference routed through
+`https://inference.local` (no API keys in the sandbox).
+
+One command covers the whole harness: **`pis`** (at the repo root). Everything
+else in this repo exists to make `pis` work.
+
+## Quickstart
 
 ```bash
 git clone <this-repo> && cd pi-harness-nvidia-openshell
-./scripts/setup.sh
+./pis setup          # guided, idempotent — safe to re-run any time
+./pis                # from inside any project: fresh sandbox + pi
+git pull             # collect the agent's commits
 ```
 
-This is idempotent and re-runnable: it inits the `OpenShell` submodule, links
-the relevant OpenShell agent skills (`openshell-cli`, `generate-sandbox-policy`,
-`debug-openshell-cluster`, `debug-inference`) into `.agents/skills/`,
-sanity-checks `openshell`/`docker`/`pi`, and asks whether to install the
-`pis` command (pi-in-sandbox wrapper, see below). Restart pi after running it
-so the new skills are picked up.
+`pis setup` installs the `pis` wrapper into your PATH (`~/.local/bin`),
+registers the local gateway, creates the inference provider and route,
+imports the git-push credential profile, builds the agent image, and runs a
+real end-to-end smoke test. `--yes` skips the prompts.
 
-# Nvidia Openshell Install
+Verify any time: `./pis doctor` (checks every moving part and prints the exact
+fix for each failure; non-zero exit on failure) and `./pis smoke` (throws away
+a real sandbox, asks the model one word).
 
-Start or restart the local gateway with:
-  brew services restart openshell
-
-Register it with the OpenShell CLI:
-  openshell gateway add https://localhost:17670 --local --name openshell
-
-## For systemd service
-To start nvidia/openshell/openshell now and restart at login:
-  brew services start nvidia/openshell/openshell
-
-## For one time start:
-Or, if you don't want/need a background service you can just run:
-  /opt/homebrew/opt/openshell/libexec/openshell-gateway-homebrew-service
-openshell: restarting OpenShell Homebrew service...
-
-On Success: 
-
-==> Successfully started `openshell` (label: homebrew.mxcl.openshell)
-openshell: registering local gateway as jayce...
-✓ Gateway 'openshell' added and set as active
-  Endpoint: https://localhost:17670
-  Type: local
-✓ TLS certificates present
-
-# Inference routing (https://inference.local)
-
-Gateway-side (run once on the host):
+## Day-to-day
 
 ```bash
-./scripts/create_vllm_provider.sh          # openai-compatible provider -> devbox vLLM
-./scripts/set_vllm_provider_for_inference.sh  # route inference.local to it
-openshell inference update --timeout 300   # long generations; hot-reloads in ~5s
+cd <project> && pis                    # fresh sandbox for this project (run)
+cd <project> && git pull               # the agent committed/pushed in the sandbox
+./pis build all                        # after agent image/policy changes
+./pis list                             # sandboxes
+./pis connect <name>                   # attach to a kept sandbox
+./pis delete <name>                    # discard a sandbox
+./pis prune --dry-run                  # find Error-phase sandboxes (then without the flag)
+./pis scratch [dir]                    # persistent scratch sandbox (no git round-trip)
 ```
 
-Inside the sandbox, `https://inference.local` is the only inference path:
-- HTTPS-only, credentials injected by the gateway (no API keys in the sandbox)
-- The router strips caller `Authorization` and rewrites `model` to the configured one
-- OpenAI-compatible patterns only: /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/models
+`pis run` (the default subcommand): creates a one-shot sandbox with an
+auto-generated name, uploads the project **including `.git`** (the uploader
+skips `.git`, so it gets a second explicit upload), rewrites an SSH origin to
+HTTPS *in the sandbox copy only*, preconfigures a git credential helper using
+your host `gh` login token (injected with `--env GITHUB_TOKEN`), and runs `pi`
+at `/sandbox/<project>`. On clean pi exit the sandbox is deleted; on abnormal
+exit (crash, Ctrl-C) it is kept and `pis connect <name>` continues it.
 
-Pi is preconfigured via `pi-config/` (baked into the image at `/sandbox/.pi/agent/`):
+## `pis` subcommands
+
+| Command | What it does |
+| --- | --- |
+| `setup [--yes]` | Guided, idempotent first-time setup (tools, gateway, provider, inference routing, git-push profile, images, smoke) |
+| `doctor` | Check every moving part; exit non-zero on failure, each failure with its fix |
+| `smoke` | Real end-to-end round-trip (throwaway sandbox, one-word model answer) |
+| `build [name\|all]` | Build agent images (manifest-driven; default `all`) |
+| `run [--agent N] [dir]` | Fresh sandbox + git round-trip for a project (default when a dir is given or no args) |
+| `list` / `connect <name>` / `delete <name>` | Sandbox lifecycle passthroughs |
+| `prune [--dry-run]` | Delete sandboxes stuck in the `Error` phase |
+| `scratch [dir]` | Persistent named scratch sandbox for non-git work |
+| `agent list` | List agent types under `agents/` (manifest-driven) |
+| `provider create [--url <ep>] [--model <m>]` | Create/refresh the OpenAI-compatible provider for the model endpoint |
+| `inference set [--provider <p>] [--model <m>] [--timeout <s>]` | Route `https://inference.local` (hot-reloads in ~5s) |
+| `profile list\|apply <name>` | Lint/import/instantiate a gateway provider profile |
+| `tools-check` | Check external tools against `tools.conf` (used by CI) |
+
+## Configuration
+
+Precedence: **env > repo-local > machine > built-in defaults**.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `PIS_GATEWAY_URL` | `https://localhost:17670` | Local gateway endpoint |
+| `PIS_INFERENCE_PROVIDER` | `devbox-vllm` | Gateway provider the route points at |
+| `PIS_INFERENCE_MODEL` | *(none)* | Model id the route rewrites to (`pis inference set`) |
+| `PIS_MODEL_ENDPOINT` | `auto` (probes localhost 8000/11434/30000) | Model server the provider calls |
+| `PIS_INFERENCE_TIMEOUT` | `300` | Route timeout in seconds (long generations) |
+| `PIS_DEFAULT_AGENT` | `base` | Agent type for `build`/`run`/`smoke` |
+
+Files: machine config `~/.config/pis/config.env`, repo-local
+`<repo>/.pis/config.env` (git-ignore it). Env overrides are the same names
+without the file. `pis setup` writes what it learns into the machine config,
+so later commands work from a fresh shell.
+
+## Inference routing (`https://inference.local`)
+
+Inside the sandbox, `https://inference.local` is the **only** inference path:
+- HTTPS-only, credentials injected by the gateway (no API keys in the sandbox)
+- The router strips caller `Authorization` and rewrites `model` to the
+  configured one
+- OpenAI-compatible patterns only: `/v1/chat/completions`, `/v1/completions`,
+  `/v1/responses`, `/v1/embeddings`, `/v1/models`
+
+Pi is preconfigured via `agents/base/pi-config/` (baked into the image at
+`/sandbox/.pi/agent/`):
 - `models.json` registers provider `openshell` at `https://inference.local/v1`
-  (openai-completions, placeholder apiKey, Qwen3.8-27B with qwen-chat-template thinking)
+  (openai-completions, placeholder apiKey, Qwen3.8-27B with
+  qwen-chat-template thinking)
 - `settings.json` sets it as the default model, so bare `pi` works
 - The npm extension packages listed in `settings.json` are **pinned** and
-  pre-installed into `/sandbox/.pi/agent/npm/` at image build time (Dockerfile).
-  pi finds them at startup and never needs `registry.npmjs.org` egress — the
-  sandbox policy grants it none. To update a package, bump the pin in
-  `pi-config/settings.json` **and** the `Dockerfile` together, then rebuild.
+  pre-installed into `/sandbox/.pi/agent/npm/` at image build time
+  (`agents/base/Dockerfile`). pi finds them at startup and never needs
+  `registry.npmjs.org` egress — the sandbox policy grants it none. To update a
+  package, bump the pin in `settings.json` **and** the Dockerfile together,
+  then rebuild. CI catches drift (`scripts/pin-drift.sh`).
 
-## Running pi in a sandbox
+## Adding an agent type
 
-Primary workflow — `scripts/pi-sandbox` (installed as `pis` by `setup.sh`):
-fresh sandbox per session, git round-trip, automatic cleanup:
+Each directory under `agents/` is one agent type: its own `Dockerfile`,
+`build.sh`, `policy.yaml`, `pi-config/`, and an `agent.json` manifest (name,
+image, default model, description). `pis build`, `pis run --agent`, and
+`pis agent list` are driven by the manifests — the image tag must be
+`pi-openshell-<name>-agent:latest` (validated, not guessed). Adding a type is
+copy + edit with no other repo changes:
 
-```bash
-./scripts/build.sh                                   # after Dockerfile/policy changes
-cd <project> && pis                                  # fresh sandbox for this project
-cd <project> && git pull                             # collect the agent's commits
+1. `cp -r agents/base agents/<name>` and edit:
+   - `agent.json` — the manifest (`name` must equal the directory name).
+   - `Dockerfile` — the agent install, tools, npm extension pins (must match
+     `pi-config/settings.json` exactly — drift makes pi fail loudly at
+     startup), image tag.
+   - `policy.yaml` — the egress policy (never add `registry.npmjs.org` to
+     work around a package problem — fix the pins instead).
+   - `pi-config/` — model registration, default model, thinking defaults,
+     package pins. The model is configured per agent here, explicitly: the
+     model id this pi-config declares is what pi uses in this agent's
+     sandboxes. Changing it means editing the pi-config and rebuilding.
+2. `pis agent list` (validates the manifest) and `pis build <name>`.
+3. `cd <project> && pis --agent <name>`.
+
+See [`agents/base/README.md`](agents/base/README.md) for the reference agent
+and its gotchas.
+
+## Providers & local models
+
+Any OpenAI-compatible local model server works; `pis provider create`
+points the gateway at it and `pis inference set` routes
+`https://inference.local` to the model you want.
+
+- **vLLM** (default): `vllm serve <model> --port 8000` →
+  `./pis provider create --url http://<host>:8000/v1 --model <model-id>`
+- **Ollama**: `ollama serve` (port 11434, OpenAI-compatible at `/v1`) →
+  `./pis provider create --url http://<host>:11434/v1 --model <model-id>`
+- **sglang**: `python -m sglang.launch_server --port 30000` →
+  `./pis provider create --url http://<host>:30000/v1 --model <model-id>`
+
+Long generations: `./pis inference set --timeout 600`. Switching models:
+`./pis inference set --model <model-id>` (hot-reloads in ~5s). After any of
+this: `./pis smoke` to prove the chain end to end. (Model ids with a provider
+prefix like `unsloth/...` are what the gateway route rewrites to; the agent's
+pi-config declares the same id with the `openshell/` provider prefix.)
+
+## Repo layout
+
+```
+pis                  the CLI (bash; this file is the spec for its commands)
+build.sh             thin wrapper: ./pis build all
+agents/              one directory per agent type — see agents/base/README.md
+tools.conf           minimum external tool versions (pis tools-check, CI)
+scripts/pin-drift.sh package pin drift check (pis doctor, CI)
+provider-profiles/   gateway-side credential provider profiles (git push)
+tests/               stub-based test suite for pis (tests/run.sh)
+.github/workflows/   CI: shellcheck + pin drift + test suite
+docs/                troubleshooting + agent workflow docs
+OpenShell/           the OpenShell source (git submodule: gateway + CLI)
 ```
 
-`pis` defaults to your current directory, so it works from anywhere: `cd`
-to a project, type `pis`, and the sandbox setup (create, upload, git config)
-happens automatically in the background before the pi TUI starts. The host
-`pi` binary is untouched. (`setup.sh` asks whether to install it; the
-installer drops a wrapper into a writable PATH dir, preferring
-`~/.local/bin`. Or manually:
-`ln -sf <repo>/scripts/pi-sandbox ~/.local/bin/pis`. `pi-sandbox /path` also
-accepts an explicit project dir.)
+## Troubleshooting
 
-- Creates a one-shot sandbox with an auto-generated name (recovered by
-diffing `sandbox list` before/after create), uploads the project
-**including `.git`** (the uploader skips `.git` otherwise, so it gets a
-second explicit upload), and runs `pi` inside at `/sandbox/<project>`.
-- The agent commits and pushes from inside: the push rule is enabled in
-  `policy.yaml` (git smart HTTP `git-receive-pack`), and a credential helper
-  is preconfigured to use the token from your host `gh` login (injected with
-  `--env GITHUB_TOKEN`, so it never lands in the sandbox's git config).
-- If your `origin` is an SSH URL (`git@github.com:...`), the **sandbox copy**
-  of origin is rewritten to the equivalent `https://` URL: SSH can't be pushed
-  from the sandbox (no egress to port 22, no keys), and the credential helper
-  only applies to HTTPS. Your host `origin` is untouched.
-- On clean pi exit the sandbox is deleted. On abnormal exit (crash, Ctrl-C)
-  it is kept and the name is printed: `openshell sandbox connect <name>` to
-  continue, `openshell sandbox delete <name>` to discard.
-
-### Why the push token is a real env var, not a provider placeholder
-
-The clean OpenShell mechanism (provider v2: gateway holds the secret, the
-sandbox gets a placeholder, the proxy rewrites it) works for `gh`/API
-traffic — see `provider-profiles/github-push.yaml` (imported profile +
-`github-push` provider instance; placeholder resolution verified against
-`api.github.com`). But the proxy only rewrites placeholders in Bearer
-headers, URL paths, and queries — not inside base64-decoded Basic auth. Git
-over HTTPS can only authenticate via Basic, and GitHub's git endpoints
-reject `Authorization: Bearer`. So `git` pushes with the real token from
-`--env`; the egress policy still confines it (only `git`/`gh` may reach
-GitHub hosts). If the proxy ever rewrites Basic auth, the provider path
-becomes fully secret-free — this gap is worth an issue upstream.
-
-### Legacy: persistent named sandbox
-
-`./scripts/run_sandbox.sh /path/to/project` keeps a fixed-name sandbox
-(`pi-sandbox`) alive across sessions and uploads the project (without
-`.git`) to `/sandbox/<project>`. Round-trip work with
-`openshell sandbox upload/download <name> <path> <dest>` (`.gitignore`
-respected on upload; `download` extracts contents directly into the
-destination dir). Useful for scratch work that does not round-trip via git.
-
-Verify inside any sandbox (e.g. after `openshell sandbox connect`):
-
-```bash
-curl https://inference.local/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":16}'
-pi --list-models | grep openshell
-pi -p "Reply with exactly one word: hi"
-```
-
-Notes:
-- A Qwen thinking model served by vLLM thinks by default; pi maps its thinking
-  level to `chat_template_kwargs.enable_thinking` (off by default). `pi --thinking high` to opt in.
-- `openshell sandbox list` shows phase `Error` when the main process exits (e.g.
-  Ctrl-C in the shell). The sandbox is kept by default; use `openshell sandbox
-  start`, recreate, or `-- sleep infinity` as the main process.
+Start with `./pis doctor` — every check prints the exact fix. Manual
+troubleshooting, error-message → cause → fix:
+[`docs/troubleshooting.md`](docs/troubleshooting.md).
