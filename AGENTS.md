@@ -1,7 +1,11 @@
 # OpenShell Pi Harness
 
 Runs the pi coding agent inside NVIDIA OpenShell sandboxes (local gateway,
-custom image, egress-restricted). See README.md for the workflow.
+locally built agent images, egress-restricted). Each directory under
+`agents/` is one agent type with its own Dockerfile, `policy.yaml`, and
+`pi-config/`; `agents/base` is the reference pi agent (see
+`agents/base/README.md`). Root `./build.sh` builds every agent image. See
+README.md for the workflow.
 
 ## OpenShell docs and CLI first
 
@@ -22,11 +26,12 @@ flags from `--help` rather than copying them.
 
 ## Gotchas
 
-- `policy.yaml` and `pi-config/` are baked into the image (see Dockerfile).
-  After editing either, rebuild with `./build.sh` before the change is live.
+- `policy.yaml` and `pi-config/` live in the agent dir (`agents/base/`) and
+  are baked into the image (see its Dockerfile). After editing either,
+  rebuild (`./build.sh`) before the change is live.
 - pi extensions are pinned and pre-installed at `/sandbox/.pi/agent/npm/`.
-  Version pins live in both `pi-config/settings.json` and the Dockerfile;
-  bump both together. Never whitelist `registry.npmjs.org` egress to fix an
+  Version pins live in both `agents/base/pi-config/settings.json` and
+  `agents/base/Dockerfile`; bump both together. Never whitelist `registry.npmjs.org` egress to fix an
   install problem — fix the pins instead.
 - Sandbox names are limited to 19 characters.
 - `sandbox create --upload` cannot be combined with `-- <COMMAND>`; create

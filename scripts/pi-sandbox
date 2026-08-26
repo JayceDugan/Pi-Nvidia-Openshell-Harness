@@ -20,12 +20,14 @@ set -euo pipefail
 # Usage:  pi-sandbox [project-dir]        (default: $PWD)
 #
 # Env:
-#   PI_SANDBOX_IMAGE  image to use (default local-openshell-pi:latest)
+#   PI_SANDBOX_IMAGE  image to use (default pi-openshell-base-agent:latest — the
+#                     base pi agent image from agents/base; point it at any
+#                     other agent image to run that agent instead)
 #   PI_CMD            command to run in the sandbox (default: pi)
 
 PROJECT_DIR="${1:-$PWD}"
 PROJ="$(basename "$PROJECT_DIR")"
-IMAGE="${PI_SANDBOX_IMAGE:-local-openshell-pi:latest}"
+IMAGE="${PI_SANDBOX_IMAGE:-pi-openshell-base-agent:latest}"
 PI_CMD="${PI_CMD:-pi}"
 SANDBOX_CREATED=false
 

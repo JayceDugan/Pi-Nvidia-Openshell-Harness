@@ -3,11 +3,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Pi Coding Agent sandbox image for OpenShell
+# Base pi agent image for OpenShell (agents/base).
 #
-# Builds on the community base sandbox and adds pi.
-# Build:  docker build -t openshell-pi --build-arg BASE_IMAGE=openshell-base .
-# Run:    openshell sandbox create --from pi
+# Builds on the community base sandbox and adds pi, its pinned npm extension
+# packages, and the sandbox egress policy. See README.md in this directory
+# for how to extend this into a different agent type.
+#
+# Build:  ./build.sh            (from this directory, or ./build.sh at the repo root)
+# Run:    openshell sandbox create --from pi-openshell-base-agent
 
 ARG BASE_IMAGE=ghcr.io/nvidia/openshell-community/sandboxes/base:latest
 FROM ${BASE_IMAGE}

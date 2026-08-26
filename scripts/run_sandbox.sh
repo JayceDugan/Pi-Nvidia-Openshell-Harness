@@ -18,7 +18,7 @@ PROJECT_NAME="$(basename "$PROJECT_DIR")"
 create_sandbox() {
   openshell sandbox create \
     --name "$NAME" \
-    --from local-openshell-pi:latest \
+    --from pi-openshell-base-agent:latest \
     --upload "$PROJECT_DIR" \
     --detach
 }

@@ -1,3 +1,25 @@
+## What this is
+
+A turn-key pi agent harness for NVIDIA OpenShell: the pi coding agent runs
+inside egress-restricted OpenShell sandboxes, fully under local control — a
+local gateway, locally built agent images, and inference routed through
+`https://inference.local` (no API keys in the sandbox).
+
+```
+agents/              one directory per agent type (its own Dockerfile, policy,
+                     config) — see agents/base/README.md for the reference
+                     base agent and how to add your own
+build.sh             builds every agent image under agents/
+scripts/             host-side workflows: setup.sh, pi-sandbox (`pis`),
+                     inference-routing helpers
+provider-profiles/   gateway-side credential provider profiles (git push)
+OpenShell/           the OpenShell source (git submodule: gateway + CLI)
+```
+
+Users spin up an agent by type:
+`openshell sandbox create --from <image-of-agent-type>` (the base agent builds
+to `pi-openshell-base-agent:latest`; the git round-trip workflow for it is `pis`).
+
 ## First-time setup
 
 ```bash
@@ -53,15 +75,18 @@ Inside the sandbox, `https://inference.local` is the only inference path:
 - The router strips caller `Authorization` and rewrites `model` to the configured one
 - OpenAI-compatible patterns only: /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/models
 
-Pi is preconfigured via `pi-config/` (baked into the image at `/sandbox/.pi/agent/`):
+Pi is preconfigured via `agents/base/pi-config/` (baked into the image at
+`/sandbox/.pi/agent/`):
 - `models.json` registers provider `openshell` at `https://inference.local/v1`
   (openai-completions, placeholder apiKey, Qwen3.8-27B with qwen-chat-template thinking)
 - `settings.json` sets it as the default model, so bare `pi` works
 - The npm extension packages listed in `settings.json` are **pinned** and
-  pre-installed into `/sandbox/.pi/agent/npm/` at image build time (Dockerfile).
+  pre-installed into `/sandbox/.pi/agent/npm/` at image build time
+  (`agents/base/Dockerfile`).
   pi finds them at startup and never needs `registry.npmjs.org` egress — the
   sandbox policy grants it none. To update a package, bump the pin in
-  `pi-config/settings.json` **and** the `Dockerfile` together, then rebuild.
+  `agents/base/pi-config/settings.json` **and** `agents/base/Dockerfile`
+  together, then rebuild.
 
 ## Running pi in a sandbox
 
@@ -69,7 +94,7 @@ Primary workflow — `scripts/pi-sandbox` (installed as `pis` by `setup.sh`):
 fresh sandbox per session, git round-trip, automatic cleanup:
 
 ```bash
-./scripts/build.sh                                   # after Dockerfile/policy changes
+./build.sh                                         # after agent image/policy changes
 cd <project> && pis                                  # fresh sandbox for this project
 cd <project> && git pull                             # collect the agent's commits
 ```
