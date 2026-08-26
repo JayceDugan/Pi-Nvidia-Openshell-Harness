@@ -17,8 +17,9 @@ FROM ${BASE_IMAGE}
 
 USER root
 
-# Install pi
-RUN npm install -g @earendil-works/pi-coding-agent
+# Install pi (pinned: the sandbox pi must match the host pi's extension
+# format; bump this together with the pi minimum in tools.conf and rebuild).
+RUN npm install -g @earendil-works/pi-coding-agent@0.84.3
 
 # File-search binaries used by pi's tools. Installed at build time because the
 # sandbox has no egress to the hosts pi's on-demand downloader would use

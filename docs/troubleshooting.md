@@ -85,6 +85,20 @@ the provider credential from `gh auth token`).
 The token in your `gh` login needs the repo's `Contents` (write) scope; re-do
 `gh auth login` with repo scope.
 
+### Why the push token is a real env var, not a provider placeholder
+
+The clean OpenShell mechanism (provider v2: gateway holds the secret, the
+sandbox gets a placeholder, the proxy rewrites it) works for `gh`/API traffic
+— see `provider-profiles/github-push.yaml` (imported profile + `github-push`
+provider instance; placeholder resolution verified against `api.github.com`).
+But the proxy only rewrites placeholders in Bearer headers, URL paths, and
+queries — not inside base64-decoded Basic auth. Git over HTTPS can only
+authenticate via Basic, and GitHub's git endpoints reject
+`Authorization: Bearer`. So `git` pushes with the real token from `--env`;
+the egress policy still confines it (only `git`/`gh` may reach GitHub hosts).
+If the proxy ever rewrites Basic auth, the provider path becomes fully
+secret-free — this gap is worth an issue upstream.
+
 ## Sandboxes
 
 **`sandbox list` shows phase `Error`**

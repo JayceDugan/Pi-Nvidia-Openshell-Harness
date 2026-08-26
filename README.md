@@ -105,28 +105,50 @@ Pi is preconfigured via `agents/base/pi-config/` (baked into the image at
   package, bump the pin in `settings.json` **and** the Dockerfile together,
   then rebuild. CI catches drift (`scripts/pin-drift.sh`).
 
-## Agents
+## Adding an agent type
 
 Each directory under `agents/` is one agent type: its own `Dockerfile`,
-`policy.yaml`, `pi-config/`, and an `agent.json` manifest (name, image tag
-convention `pi-openshell-<name>-agent:latest`, default model, description).
-`pis build` / `pis agent list` discover agents from the manifests — adding a
-type is one directory, no script edits. See
-[`agents/base/README.md`](agents/base/README.md) for the reference base agent.
+`build.sh`, `policy.yaml`, `pi-config/`, and an `agent.json` manifest (name,
+image, default model, description). `pis build`, `pis run --agent`, and
+`pis agent list` are driven by the manifests — the image tag must be
+`pi-openshell-<name>-agent:latest` (validated, not guessed). Adding a type is
+copy + edit with no other repo changes:
 
-## Why the push token is a real env var, not a provider placeholder
+1. `cp -r agents/base agents/<name>` and edit:
+   - `agent.json` — the manifest (`name` must equal the directory name).
+   - `Dockerfile` — the agent install, tools, npm extension pins (must match
+     `pi-config/settings.json` exactly — drift makes pi fail loudly at
+     startup), image tag.
+   - `policy.yaml` — the egress policy (never add `registry.npmjs.org` to
+     work around a package problem — fix the pins instead).
+   - `pi-config/` — model registration, default model, thinking defaults,
+     package pins. The model is configured per agent here, explicitly: the
+     model id this pi-config declares is what pi uses in this agent's
+     sandboxes. Changing it means editing the pi-config and rebuilding.
+2. `pis agent list` (validates the manifest) and `pis build <name>`.
+3. `cd <project> && pis --agent <name>`.
 
-The clean OpenShell mechanism (provider v2: gateway holds the secret, the
-sandbox gets a placeholder, the proxy rewrites it) works for `gh`/API traffic
-— see `provider-profiles/github-push.yaml` (imported profile + `github-push`
-provider instance; placeholder resolution verified against `api.github.com`).
-But the proxy only rewrites placeholders in Bearer headers, URL paths, and
-queries — not inside base64-decoded Basic auth. Git over HTTPS can only
-authenticate via Basic, and GitHub's git endpoints reject
-`Authorization: Bearer`. So `git` pushes with the real token from `--env`;
-the egress policy still confines it (only `git`/`gh` may reach GitHub hosts).
-If the proxy ever rewrites Basic auth, the provider path becomes fully
-secret-free — this gap is worth an issue upstream.
+See [`agents/base/README.md`](agents/base/README.md) for the reference agent
+and its gotchas.
+
+## Providers & local models
+
+Any OpenAI-compatible local model server works; `pis provider create`
+points the gateway at it and `pis inference set` routes
+`https://inference.local` to the model you want.
+
+- **vLLM** (default): `vllm serve <model> --port 8000` →
+  `./pis provider create --url http://<host>:8000/v1 --model <model-id>`
+- **Ollama**: `ollama serve` (port 11434, OpenAI-compatible at `/v1`) →
+  `./pis provider create --url http://<host>:11434/v1 --model <model-id>`
+- **sglang**: `python -m sglang.launch_server --port 30000` →
+  `./pis provider create --url http://<host>:30000/v1 --model <model-id>`
+
+Long generations: `./pis inference set --timeout 600`. Switching models:
+`./pis inference set --model <model-id>` (hot-reloads in ~5s). After any of
+this: `./pis smoke` to prove the chain end to end. (Model ids with a provider
+prefix like `unsloth/...` are what the gateway route rewrites to; the agent's
+pi-config declares the same id with the `openshell/` provider prefix.)
 
 ## Repo layout
 

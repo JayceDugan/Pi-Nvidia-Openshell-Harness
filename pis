@@ -415,9 +415,20 @@ step_provider() {
   ok "endpoint: $endpoint (provider: $prov)"
   if openshell provider get "$prov" >/dev/null 2>&1; then
     ok "provider '$prov' exists — refreshing config"
-    openshell provider update "$prov" --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$endpoint"
   else
     ok "creating provider '$prov'"
+  fi
+  ensure_openai_provider "$prov" "$endpoint"
+}
+
+# Create or refresh the OpenAI-compatible provider for an endpoint (no real
+# credential: the gateway injects one at request time; OPENAI_BASE_URL is the
+# only config the router needs).
+ensure_openai_provider() { # name, endpoint
+  local prov=$1 endpoint=$2
+  if openshell provider get "$prov" >/dev/null 2>&1; then
+    openshell provider update "$prov" --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$endpoint"
+  else
     openshell provider create --name "$prov" --type openai \
       --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$endpoint"
   fi
@@ -1042,12 +1053,7 @@ cmd_provider() {
       url="${url:-$(resolve_model_endpoint)}"
       cfg_set PIS_MODEL_ENDPOINT "$url"
       echo "Creating/refreshing provider '$prov' -> $url"
-      if openshell provider get "$prov" >/dev/null 2>&1; then
-        openshell provider update "$prov" --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$url"
-      else
-        openshell provider create --name "$prov" --type openai \
-          --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$url"
-      fi
+      ensure_openai_provider "$prov" "$url"
       if [ -n "$model" ]; then
         cfg_set PIS_INFERENCE_MODEL "$model"
         cmd_inference_set --provider "$prov" --model "$model"
