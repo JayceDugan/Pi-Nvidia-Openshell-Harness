@@ -1,0 +1,8 @@
+#!/bin/bash
+# Test stub for pi. Exits with $PIS_STUB_DIR/pi.exit (default 0).
+set -u
+if [ "${1:-}" = "--version" ]; then echo "pi 9.9.9"; exit 0; fi
+if [ -f "$PIS_STUB_DIR/pi.exit" ]; then
+  exit "$(cat "$PIS_STUB_DIR/pi.exit")"
+fi
+exit 0

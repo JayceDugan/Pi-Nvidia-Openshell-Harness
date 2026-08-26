@@ -1,0 +1,149 @@
+#!/bin/bash
+# Test stub for the openshell CLI. Logs argv, emulates stateful behavior driven
+# by files in $PIS_STUB_DIR:
+#   gateway.list.json      canned `gateway list -o json` output (state: `add` writes it)
+#   provider.<name>        presence marks the provider as existing (state: `create` writes it)
+#   inference.get.txt      canned `inference get` output (state: `set` writes it)
+#   sandbox.get.json       canned `sandbox get -o json` output
+#   sandbox.list.json      canned `sandbox list -o json` output
+#   smoke.answer           canned model answer for sandbox exec (absent => exec fails)
+#   sandbox.create.exit    exit code for `sandbox create`
+set -u
+
+log() {
+  local line="openshell" a
+  for a in "$@"; do line="$line $(printf '%q' "$a")"; done
+  printf '%s\n' "$line" >> "$PIS_STUB_DIR/calls.log"
+}
+log "$@"
+
+arg_value() { # --flag <value> or --flag=<value>
+  local flag=$1 a
+  shift
+  while [ $# -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+      "$flag") if [ $# -gt 0 ]; then printf '%s' "$1"; shift; fi; return 0 ;;
+      "$flag"=*) printf '%s' "${a#*=}"; return 0 ;;
+    esac
+  done
+  printf ''
+}
+
+if [ "${1:-}" = "--version" ]; then echo "openshell 9.9.9"; exit 0; fi
+
+cmd1="${1:-}"; cmd2="${2:-}"
+case "$cmd1" in
+  gateway)
+    case "$cmd2" in
+      list)
+        f="$PIS_STUB_DIR/gateway.list.json"
+        if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
+        exit 0 ;;
+      add)
+        ep=""
+        for a in "$@"; do
+          case "$a" in
+            -*) ;;
+            http*) ep="$a"; break ;;
+          esac
+        done
+        printf '[{"active":true,"endpoint":"%s","name":"openshell","type":"local"}]\n' "$ep" \
+          > "$PIS_STUB_DIR/gateway.list.json"
+        echo "Gateway 'openshell' added and set as active"
+        exit 0 ;;
+      select) echo "active: openshell"; exit 0 ;;
+    esac
+    exit 0 ;;
+  provider)
+    case "$cmd2" in
+      get)
+        name="${3:-}"
+        if [ -f "$PIS_STUB_DIR/provider.$name" ]; then
+          echo "Provider $name"; exit 0
+        fi
+        echo "provider $name not found" >&2
+        exit 1 ;;
+      create)
+        name="$(arg_value --name "$@")"
+        touch "$PIS_STUB_DIR/provider.$name"
+        echo "created provider $name"; exit 0 ;;
+      update)
+        name="$(arg_value --name "$@")"
+        [ -n "$name" ] || name="${2:-}"
+        touch "$PIS_STUB_DIR/provider.$name"
+        echo "updated provider $name"; exit 0 ;;
+      list)
+        for f in "$PIS_STUB_DIR"/provider.*; do
+          [ -e "$f" ] || continue
+          basename "$f" | sed 's/^provider\.//'
+        done
+        exit 0 ;;
+      profile)
+        echo "profile ok"; exit 0 ;;
+    esac
+    exit 0 ;;
+  inference)
+    case "$cmd2" in
+      set)
+        p="$(arg_value --provider "$@")"
+        m="$(arg_value --model "$@")"
+        {
+          echo "Inference:"
+          echo ""
+          echo "  Workspace: default"
+          echo "  Provider: $p"
+          echo "  Model: $m"
+        } > "$PIS_STUB_DIR/inference.get.txt"
+        echo "inference route updated"; exit 0 ;;
+      get)
+        f="$PIS_STUB_DIR/inference.get.txt"
+        if [ -f "$f" ]; then cat "$f"; else
+          echo "Inference:"
+          echo ""
+          echo "  Provider: <unset>"
+          echo "  Model: <unset>"
+        fi
+        exit 0 ;;
+    esac
+    exit 0 ;;
+  sandbox)
+    case "$cmd2" in
+      create)
+        if [ -f "$PIS_STUB_DIR/sandbox.create.exit" ]; then
+          exit "$(cat "$PIS_STUB_DIR/sandbox.create.exit")"
+        fi
+        echo "sandbox created"; exit 0 ;;
+      list)
+        f="$PIS_STUB_DIR/sandbox.list.json"
+        if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
+        exit 0 ;;
+      get)
+        f="$PIS_STUB_DIR/sandbox.get.json"
+        if [ -f "$f" ]; then cat "$f"; else printf 'null\n'; fi
+        exit 0 ;;
+      upload|delete|connect)
+        echo "ok $cmd2"; exit 0 ;;
+      exec)
+        # Last arg is the bash -lc script. Emulate the sandbox running the
+        # model round-trip (smoke/doctor) or pi (run) with the stubbed exit.
+        script="${@: -1}"
+        case "$script" in
+          *inference.local*)
+            if [ -f "$PIS_STUB_DIR/smoke.answer" ]; then
+              cat "$PIS_STUB_DIR/smoke.answer"
+              exit 0
+            fi
+            echo "curl: (7) failed to connect" >&2
+            exit 7 ;;
+          *"exec pi"*)
+            if [ -f "$PIS_STUB_DIR/pi.exit" ]; then
+              exit "$(cat "$PIS_STUB_DIR/pi.exit")"
+            fi
+            exit 0 ;;
+          *) exit 0 ;;
+        esac ;;
+    esac
+    exit 0 ;;
+esac
+exit 0

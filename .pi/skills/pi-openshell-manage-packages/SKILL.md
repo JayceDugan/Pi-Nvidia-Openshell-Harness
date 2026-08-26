@@ -45,10 +45,10 @@ missing or drifted: fix the image build / pins per the steps below. The
    deserve its own narrow policy entry.
 3. Add `"npm:<pkg>@<version>"` to `packages` in `agents/base/pi-config/settings.json`.
 4. Add `<pkg>@<version>` to the `agents/base/Dockerfile` preinstall block, same version.
-5. Rebuild and recreate the sandbox:
+5. Rebuild and run the end-to-end check:
    ```bash
-   ./build.sh
-   ./scripts/run_sandbox.sh
+   ./pis build all
+   ./pis smoke
    ```
 6. Verify inside the sandbox. Done when the package directory exists and pi
    starts with no npm install attempts or 403s:

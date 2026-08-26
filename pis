@@ -1,0 +1,1218 @@
+#!/usr/bin/env bash
+#
+# pis — one entry point for the pi-in-OpenShell harness.
+#
+# Subcommands:
+#   setup [--yes]              guided, idempotent setup (tools, gateway, provider,
+#                              inference routing, git-push profile, images, smoke)
+#   doctor                     check every moving part; exit non-zero on failure
+#   smoke                      real end-to-end round-trip (real gateway, throwaway
+#                              sandbox, one-word model answer)
+#   build [name|all]           build agent images (default: all)
+#   run [--agent N] [dir]      fresh sandbox + git round-trip for a project (default
+#                              subcommand when a directory is given or no args)
+#   list                       list sandboxes
+#   connect <name>             connect to an existing sandbox
+#   delete <name>              delete a sandbox
+#   prune [--dry-run]          delete sandboxes in the Error phase
+#   scratch [dir]              persistent scratch sandbox (non-git round-trips)
+#   agent list                 list agent types under agents/ (manifest-driven)
+#   provider create [...]      create/refresh the OpenAI-compatible provider for the
+#                              local model endpoint
+#   inference set [...]        route the sandbox inference endpoint (hot-reloads)
+#   profile list|apply <name>  lint/import/instantiate a gateway provider profile
+#   tools-check                check external tools against tools.conf (used by CI)
+#
+# Configuration (precedence: env > repo-local > machine > built-in defaults):
+#   PIS_GATEWAY_URL           default https://localhost:17670
+#   PIS_INFERENCE_PROVIDER    default devbox-vllm
+#   PIS_INFERENCE_MODEL       (none — set via `pis inference set`)
+#   PIS_MODEL_ENDPOINT        default auto (probes localhost ports)
+#   PIS_INFERENCE_TIMEOUT     default 300 (seconds)
+#   PIS_DEFAULT_AGENT         default base
+#   Machine config:  ~/.config/pis/config.env        (PIS_CONFIG_FILE to override)
+#   Repo-local:      <repo>/.pis/config.env          (PIS_REPO_CONFIG_FILE to override)
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOLS_CONF="$ROOT/tools.conf"
+
+# ---------------------------------------------------------------- config ------
+
+MACHINE_CONFIG_FILE=""
+REPO_CONFIG_FILE=""
+
+load_config() {
+  MACHINE_CONFIG_FILE="${PIS_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/pis/config.env}"
+  REPO_CONFIG_FILE="${PIS_REPO_CONFIG_FILE:-$ROOT/.pis/config.env}"
+}
+
+# First KEY=VALUE for $2 in file $1 (comments stripped), or empty.
+cfg_raw() {
+  local file=$1 key=$2 line
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    case "$line" in
+      "$key"=*) printf '%s' "${line#*=}"; return 0 ;;
+    esac
+  done < "$file"
+  return 0
+}
+
+# Resolve a key: env > repo-local > machine > built-in default.
+cfg_get() {
+  local key=$1 v
+  v="${!key-}"
+  if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+  v="$(cfg_raw "$REPO_CONFIG_FILE" "$key")"
+  if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+  v="$(cfg_raw "$MACHINE_CONFIG_FILE" "$key")"
+  if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+  case "$key" in
+    PIS_GATEWAY_URL) printf 'https://localhost:17670' ;;
+    PIS_INFERENCE_PROVIDER) printf 'devbox-vllm' ;;
+    PIS_INFERENCE_TIMEOUT) printf '300' ;;
+    PIS_MODEL_ENDPOINT) printf 'auto' ;;
+    PIS_DEFAULT_AGENT) printf 'base' ;;
+    *) printf '' ;;
+  esac
+}
+
+# Persist a value to the machine config (idempotent upsert).
+cfg_set() {
+  local key=$1 val=$2 tmp
+  mkdir -p "$(dirname "$MACHINE_CONFIG_FILE")"
+  tmp="$(mktemp)"
+  [ -f "$MACHINE_CONFIG_FILE" ] && grep -v "^${key}=" "$MACHINE_CONFIG_FILE" > "$tmp" || true
+  mv "$tmp" "$MACHINE_CONFIG_FILE"
+  printf '%s=%s\n' "$key" "$val" >> "$MACHINE_CONFIG_FILE"
+  chmod 600 "$MACHINE_CONFIG_FILE" 2>/dev/null || true
+}
+
+# ----------------------------------------------------------------- output ----
+
+ok()   { printf '  ok: %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+ASSUME_YES=false
+
+# Prompt (default $2). --yes => yes; non-interactive => default.
+ask() {
+  local question=$1 default=$2 answer
+  if [ "$ASSUME_YES" = true ]; then return 0; fi
+  if [ ! -t 0 ]; then [ "$default" = "y" ]; return; fi
+  read -r -p "$question [$default] " answer || answer=""
+  case "${answer:-$default}" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# -------------------------------------------------------------- versions -----
+
+# First dotted numeric version in $1.
+version_of() {
+  printf '%s\n' "$1" | grep -Eo '[0-9]+(\.[0-9]+)+' | head -1 || true
+}
+
+# true if $1 (actual) >= $2 (minimum).
+version_at_least() {
+  local a=$1 m=$2 i av mv
+  local -a A M
+  IFS=. read -r -a A <<< "$a"
+  IFS=. read -r -a M <<< "$m"
+  for i in 0 1 2 3; do
+    av="${A[$i]:-0}"; mv="${M[$i]:-0}"
+    av="${av%%[!0-9]*}"; mv="${mv%%[!0-9]*}"
+    [ -n "$av" ] || av=0; [ -n "$mv" ] || mv=0
+    if [ "$av" -gt "$mv" ]; then return 0; fi
+    if [ "$av" -lt "$mv" ]; then return 1; fi
+  done
+  return 0
+}
+
+# Version string for a tool (empty if missing).
+tool_version() {
+  local tool=$1 out
+  case "$tool" in
+    gh|pi|git|docker|openshell)
+      if ! out="$("$tool" --version 2>/dev/null)"; then return 0; fi
+      ;;
+    *) return 0 ;;
+  esac
+  version_of "$out"
+}
+
+# --------------------------------------------------------------- agents ------
+
+MANIFEST="agent.json"
+
+agent_dirs() {
+  local d
+  for d in "$ROOT"/agents/*/; do
+    [ -d "$d" ] || continue
+    basename "$d"
+  done
+}
+
+# manifest <agent> <field>  (name|image|default_model|description)
+manifest_get() {
+  local agent=$1 field=$2 f="$ROOT/agents/$1/$MANIFEST"
+  [ -f "$f" ] || return 1
+  python3 - "$f" "$field" <<'EOF'
+import json, sys
+try:
+    m = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+v = m.get(sys.argv[2], "")
+print("" if v is None else v)
+EOF
+}
+
+# Validate an agent dir: manifest exists, image tag matches the convention,
+# required files present. Prints a problem and returns 1 on the first error.
+validate_agent() {
+  local agent=$1 dir="$ROOT/agents/$1"
+  [ -d "$dir" ] || { echo "agents/$agent does not exist"; return 1; }
+  if [ ! -f "$dir/$MANIFEST" ]; then
+    echo "agents/$agent is missing $MANIFEST (required: name, image, default_model, description)"
+    return 1
+  fi
+  local name image
+  name="$(manifest_get "$agent" name || true)"
+  image="$(manifest_get "$agent" image || true)"
+  if [ -n "$name" ] && [ "$name" != "$agent" ]; then
+    echo "agents/$agent/$MANIFEST name '$name' does not match the directory name"
+    return 1
+  fi
+  if [ "$image" != "pi-openshell-$agent-agent:latest" ]; then
+    echo "agents/$agent/$MANIFEST image '$image' breaks the tag convention (expected pi-openshell-$agent-agent:latest)"
+    return 1
+  fi
+  local f
+  for f in Dockerfile build.sh policy.yaml; do
+    if [ ! -f "$dir/$f" ]; then
+      echo "agents/$agent is missing required file $f"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Image tag for an agent (error on invalid manifest).
+agent_image() {
+  local agent=$1 problem
+  if problem="$(validate_agent "$agent")"; then
+    manifest_get "$agent" image
+  else
+    die "invalid agent '$agent': $problem"
+  fi
+}
+
+image_built() {
+  local image=$1
+  [ -n "$(docker images -q "$image" 2>/dev/null)" ]
+}
+
+# --------------------------------------------------------------- helpers ----
+
+# Local model endpoint: configured value, or probe common local ports.
+# probe_model_endpoint_or_empty returns empty when no local server answers;
+# probe_model_endpoint always returns a default (for config prompts).
+probe_model_endpoint_or_empty() {
+  local c
+  for c in \
+    "http://127.0.0.1:8000/v1" \
+    "http://127.0.0.1:11434/v1" \
+    "http://127.0.0.1:30000/v1"; do
+    if curl -fsS --max-time 2 "$c/models" >/dev/null 2>&1; then
+      printf '%s' "$c"
+      return 0
+    fi
+  done
+  printf ''
+}
+
+probe_model_endpoint() {
+  local e
+  e="$(probe_model_endpoint_or_empty)"
+  if [ -n "$e" ]; then
+    printf '%s' "$e"
+    return 0
+  fi
+  printf 'http://127.0.0.1:8000/v1'
+}
+
+resolve_model_endpoint() {
+  local e
+  e="$(cfg_get PIS_MODEL_ENDPOINT)"
+  if [ "$e" = "auto" ] || [ -z "$e" ]; then
+    e="$(probe_model_endpoint)"
+  fi
+  printf '%s' "$e"
+}
+
+# Sandbox name: project slug + short timestamp, within the 19-char limit.
+gen_sandbox_name() {
+  local proj stamp
+  proj="$(basename "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+  [ -n "$proj" ] || proj=proj
+  proj="${proj:0:14}"
+  stamp="$(printf '%04x' $(( $(date +%s) % 65536 )))"
+  printf '%s-%s' "$proj" "$stamp"
+}
+
+# Rewrite an origin URL to its https form (sandbox copies can't push over SSH).
+origin_https() {
+  local url=$1
+  case "$url" in
+    git@*:*)
+      local host path
+      host="${url#git@}"; host="${host%%:*}"; path="${url#*:}"
+      printf 'https://%s/%s' "$host" "$path" ;;
+    ssh://git@*)
+      local rest host path
+      rest="${url#ssh://git@}"; host="${rest%%/*}"; host="${host%%:*}"; path="${rest#*/}"
+      printf 'https://%s/%s' "$host" "$path" ;;
+    https://*)
+      printf '%s' "$url" ;;
+    *)
+      printf '' ;;
+  esac
+}
+
+# ------------------------------------------------------------ subcommands ----
+
+usage() {
+  sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+# ------------------------------------------------------------- setup ---------
+
+install_pis_wrapper() {
+  local dirs="$HOME/.local/bin" d dest="$HOME/.local/bin" ifsave="$IFS"
+  IFS=':'
+  # shellcheck disable=SC2086  # deliberate word-splitting of PATH
+  for d in $PATH; do dirs="$dirs $d"; done
+  IFS="$ifsave"
+  for d in $dirs; do
+    if [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ]; then
+      dest="$d"
+      break
+    fi
+  done
+  mkdir -p "$dest"
+  cat > "$dest/pis" <<EOF
+#!/usr/bin/env bash
+exec "$ROOT/pis" "\$@"
+EOF
+  chmod +x "$dest/pis"
+  ok "installed $dest/pis"
+  case ":$PATH:" in
+    *":$dest:"*) ;;
+    *) warn "$dest is not on your PATH: add  export PATH=\"\$PATH:$dest\"  to your shell rc" ;;
+  esac
+}
+
+step_tools() {
+  echo "==> External tools"
+  local tool min missing=false
+  while IFS='=' read -r tool min; do
+    case "$tool" in ''|'#'*) continue ;; esac
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      warn "missing: $tool (minimum $min)"
+      missing=true
+      continue
+    fi
+    local v
+    v="$(tool_version "$tool")"
+    if [ -z "$v" ]; then
+      warn "$tool --version did not report a version"
+      continue
+    fi
+    if version_at_least "$v" "$min"; then
+      ok "$tool $v (>= $min)"
+    else
+      warn "$tool $v is below minimum $min — upgrade it"
+      missing=true
+    fi
+  done < "$TOOLS_CONF"
+  if $missing; then
+    die "external tools missing or too old — fix the items above, then re-run pis setup"
+  fi
+}
+
+step_submodule() {
+  echo "==> OpenShell submodule + agent skills"
+  if [ ! -d OpenShell/.agents/skills ]; then
+    if [ -d OpenShell ] && [ -d OpenShell/.agents ]; then
+      ok "OpenShell source present (no .agents/skills; skipping skill links)"
+      return 0
+    fi
+    ok "initializing OpenShell submodule"
+    git submodule update --init OpenShell || die "git submodule update --init OpenShell failed"
+  fi
+  if [ ! -d OpenShell/.agents/skills ]; then
+    die "OpenShell/.agents/skills not found — submodule checkout looks wrong"
+  fi
+  local skill
+  for skill in openshell-cli generate-sandbox-policy debug-openshell-cluster debug-inference; do
+    if [ ! -d "OpenShell/.agents/skills/$skill" ]; then
+      warn "skipping $skill (not in submodule; upstream layout changed?)"
+      continue
+    fi
+    mkdir -p .agents/skills
+    ln -sfn "../../OpenShell/.agents/skills/$skill" ".agents/skills/$skill"
+    ok "linked $skill"
+  done
+}
+
+step_gateway() {
+  echo "==> Gateway"
+  local gw
+  gw="$(cfg_get PIS_GATEWAY_URL)"
+  if openshell gateway list -o json 2>/dev/null | grep -qF "$gw"; then
+    ok "registered: $gw"
+    return 0
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    ok "restarting the gateway service"
+    brew services restart openshell >/dev/null 2>&1 || warn "brew services restart openshell failed (is the brew service installed?)"
+  else
+    warn "brew not found — start the gateway manually (e.g. the openshell-gateway service)"
+  fi
+  ok "registering $gw with the CLI"
+  openshell gateway add "$gw" --local --name openshell || {
+    # Already registered under a different probe; make sure it is selectable.
+    openshell gateway select openshell || die "could not register the gateway at $gw"
+  }
+  ok "gateway registered"
+}
+
+step_provider() {
+  echo "==> Model provider"
+  local prov endpoint answer
+  prov="$(cfg_get PIS_INFERENCE_PROVIDER)"
+  endpoint="$(resolve_model_endpoint)"
+  if [ -t 0 ] || [ "$ASSUME_YES" = true ]; then
+    if [ "$ASSUME_YES" = true ]; then
+      answer=""
+    else
+      read -r -p "Local model endpoint [$endpoint] " answer || answer=""
+    fi
+    if [ -n "$answer" ]; then
+      endpoint="$answer"
+    fi
+  fi
+  if [ "$endpoint" != "$(cfg_get PIS_MODEL_ENDPOINT)" ]; then
+    cfg_set PIS_MODEL_ENDPOINT "$endpoint"
+  fi
+  ok "endpoint: $endpoint (provider: $prov)"
+  if openshell provider get "$prov" >/dev/null 2>&1; then
+    ok "provider '$prov' exists — refreshing config"
+    openshell provider update "$prov" --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$endpoint"
+  else
+    ok "creating provider '$prov'"
+    openshell provider create --name "$prov" --type openai \
+      --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$endpoint"
+  fi
+}
+
+step_inference() {
+  echo "==> Inference routing"
+  local prov model timeout_s
+  prov="$(cfg_get PIS_INFERENCE_PROVIDER)"
+  model="$(cfg_get PIS_INFERENCE_MODEL)"
+  timeout_s="$(cfg_get PIS_INFERENCE_TIMEOUT)"
+  if [ -z "$model" ]; then
+    if yes || [ ! -t 0 ]; then
+      warn "no inference model configured — set it with: pis inference set --provider $prov --model <model>"
+      return 0
+    fi
+    local answer
+    read -r -p "Inference model to route to [skip] " answer || answer=""
+    [ -n "$answer" ] || { warn "skipping (no model)"; return 0; }
+    model="$answer"
+    cfg_set PIS_INFERENCE_MODEL "$model"
+  fi
+  ok "routing $prov / $model (timeout ${timeout_s}s)"
+  openshell inference set --provider "$prov" --model "$model" --timeout "$timeout_s"
+  return 0
+}
+
+step_profile() {
+  echo "==> git-push provider profile"
+  cmd_profile_apply github-push
+}
+
+step_images() {
+  echo "==> Agent images"
+  cmd_build all
+}
+
+step_smoke() {
+  echo "==> Sanity round-trip"
+  if ask "Run a throwaway-sandbox round-trip against the model now?" y; then
+    cmd_smoke
+  else
+    ok "skipped (available as: pis smoke)"
+  fi
+}
+
+cmd_setup() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --yes|-y) ASSUME_YES=true ;;
+      --help|-h) usage ;;
+      *) die "unknown setup option: $arg" ;;
+    esac
+  done
+  cd "$ROOT"
+  echo "pis setup (idempotent — safe to re-run)"
+  install_pis_wrapper
+  step_tools
+  step_submodule
+  step_gateway
+  step_provider
+  step_inference
+  step_profile
+  step_images
+  step_smoke
+  echo "==> Done. Notes:"
+  echo "  - restart pi so newly linked skills are picked up"
+  echo "  - run pi in a sandbox: cd <project> && pis"
+}
+
+# ------------------------------------------------------------- doctor --------
+
+DOCTOR_FAILED=0
+
+doctor_report() { # status, message, [fix]
+  local status=$1 msg=$2 fix=${3:-}
+  case "$status" in
+    PASS) printf '[PASS] %s\n' "$msg"
+      ;;
+    WARN)
+      printf '[WARN] %s\n' "$msg"
+      if [ -n "$fix" ]; then printf '       hint: %s\n' "$fix"; fi
+      ;;
+    SKIP)
+      printf '[SKIP] %s\n' "$msg"
+      if [ -n "$fix" ]; then printf '       hint: %s\n' "$fix"; fi
+      ;;
+    FAIL)
+      printf '[FAIL] %s\n' "$msg"
+      if [ -n "$fix" ]; then printf '       fix: %s\n' "$fix"; fi
+      DOCTOR_FAILED=1
+      ;;
+  esac
+}
+
+check_tools() {
+  local tool min v
+  while IFS='=' read -r tool min; do
+    case "$tool" in ''|'#'*) continue ;; esac
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      doctor_report FAIL "$tool is not installed" "$(tool_install_fix "$tool")"
+      continue
+    fi
+    v="$(tool_version "$tool")"
+    if [ -n "$v" ] && ! version_at_least "$v" "$min"; then
+      doctor_report FAIL "$tool $v is below minimum $min" "$(tool_install_fix "$tool")"
+    else
+      doctor_report PASS "$tool ${v:-?} (>= $min)"
+    fi
+  done < "$TOOLS_CONF"
+}
+
+tool_install_fix() {
+  case "$1" in
+    openshell) echo "brew install nvidia/openshell/openshell" ;;
+    docker) echo "brew install --cask docker" ;;
+    pi) echo "npm install -g @earendil-works/pi-coding-agent" ;;
+    gh) echo "brew install gh" ;;
+    git) echo "xcode-select --install" ;;
+    *) echo "install $1" ;;
+  esac
+}
+
+check_gateway() {
+  local gw
+  gw="$(cfg_get PIS_GATEWAY_URL)"
+  if openshell gateway list -o json 2>/dev/null | grep -qF "$gw"; then
+    doctor_report PASS "gateway registered: $gw"
+  else
+    doctor_report FAIL "gateway $gw is not registered with the CLI" \
+      "brew services restart openshell && openshell gateway add $gw --local --name openshell"
+  fi
+}
+
+check_submodule() {
+  if [ ! -d "$ROOT/OpenShell/.agents/skills" ]; then
+    doctor_report FAIL "OpenShell submodule/skills missing" "pis setup"
+    return 0
+  fi
+  local linked=0 skill
+  for skill in openshell-cli generate-sandbox-policy debug-openshell-cluster debug-inference; do
+    if [ -e "$ROOT/.agents/skills/$skill" ]; then linked=$((linked + 1)); fi
+  done
+  doctor_report PASS "OpenShell submodule + agent skills ($linked linked)"
+}
+
+check_gh() {
+  if ! command -v gh >/dev/null 2>&1; then
+    doctor_report SKIP "gh not installed (needed only for the git round-trip)"
+    return 0
+  fi
+  if gh auth status >/dev/null 2>&1; then
+    doctor_report PASS "gh authenticated"
+  else
+    doctor_report FAIL "gh is not authenticated" "gh auth login"
+  fi
+}
+
+check_images() {
+  local agent problem image
+  for agent in $(agent_dirs); do
+    if ! problem="$(validate_agent "$agent" 2>&1)"; then
+      doctor_report FAIL "agent '$agent' has an invalid manifest: $problem" \
+        "fix agents/$agent (see: pis agent list)"
+      continue
+    fi
+    image="$(manifest_get "$agent" image)"
+    if image_built "$image"; then
+      doctor_report PASS "image built: $image"
+    else
+      doctor_report FAIL "image not built: $image" "pis build $agent"
+    fi
+  done
+}
+
+check_provider() {
+  local prov
+  prov="$(cfg_get PIS_INFERENCE_PROVIDER)"
+  if openshell provider get "$prov" >/dev/null 2>&1; then
+    doctor_report PASS "provider healthy: $prov"
+  else
+    doctor_report FAIL "provider not found: $prov" \
+      "pis provider create --url $(resolve_model_endpoint)"
+  fi
+}
+
+check_inference() {
+  local prov model out gw_model
+  prov="$(cfg_get PIS_INFERENCE_PROVIDER)"
+  model="$(cfg_get PIS_INFERENCE_MODEL)"
+  out="$(openshell inference get 2>/dev/null | sed -e 's/\x1b\[[0-9;]*m//g' || true)"
+  gw_model="$(printf '%s' "$out" | grep -E '^ *Model:' | head -1 | sed 's/^ *Model: *//' || true)"
+  case "$gw_model" in ""|"<none>"|none) gw_model="" ;; esac
+  if ! printf '%s' "$out" | grep -qF "Provider: $prov"; then
+    doctor_report FAIL "inference route not set to provider $prov" \
+      "pis inference set --provider $prov --model $model"
+    return 0
+  fi
+  if [ -n "$model" ] && ! printf '%s' "$out" | grep -qF "Model: $model"; then
+    doctor_report FAIL "inference route model does not match config ('$model')" \
+      "pis inference set --provider $prov --model $model"
+    return 0
+  fi
+  doctor_report PASS "inference route: $prov / ${model:-<unset>}" 
+  if [ -z "$model" ] && [ -n "$gw_model" ]; then
+    doctor_report WARN "gateway route model '$gw_model' is not in the host config" \
+      "persist it so future runs can manage the route: pis inference set --model $gw_model"
+  fi
+  local endpoint endpoint_cfg
+  endpoint_cfg="$(cfg_get PIS_MODEL_ENDPOINT)"
+  if [ "$endpoint_cfg" = "auto" ] || [ -z "$endpoint_cfg" ]; then
+    endpoint="$(probe_model_endpoint_or_empty)"
+    if [ -z "$endpoint" ]; then
+      doctor_report SKIP "model endpoint not configured and no local model server found" \
+        "point PIS_MODEL_ENDPOINT at your model server, or start one on localhost (vLLM 8000 / Ollama 11434 / sglang 30000)"
+      return 0
+    fi
+  else
+    endpoint="$endpoint_cfg"
+  fi
+  if curl -fsS --max-time 10 \
+      "$endpoint/chat/completions" \
+      --json '{"messages":[{"role":"user","content":"Reply with exactly one word: hi"}],"max_tokens":16}' \
+      >/dev/null 2>&1; then
+    doctor_report PASS "model endpoint answering: $endpoint"
+  else
+    doctor_report FAIL "model endpoint not answering: $endpoint" \
+      "check the local model server (vLLM/Ollama/sglang) is up, then: pis inference set"
+  fi
+}
+
+check_pins() {
+  local agent
+  for agent in $(agent_dirs); do
+    [ -d "$ROOT/agents/$agent/pi-config" ] || continue
+    if "$ROOT/scripts/pin-drift.sh" "$agent" >/dev/null; then
+      doctor_report PASS "package pins in sync: $agent"
+    else
+      doctor_report FAIL "package pin drift in agent '$agent'" \
+        "sync agents/$agent/pi-config/settings.json with its Dockerfile, then: pis build $agent"
+    fi
+  done
+}
+
+check_model_divergence() {
+  local agent out model gw_model
+  agent="$(cfg_get PIS_DEFAULT_AGENT)"
+  local f="$ROOT/agents/$agent/pi-config/settings.json"
+  [ -f "$f" ] || return 0
+  # The pi-side default model lives in pi-config/settings.json (defaultModel);
+  # the gateway route carries the bare model id.
+  model="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("defaultModel",""))' "$f" 2>/dev/null || true)"
+  # pi-side model ids carry the provider prefix (e.g. "openshell/...");
+  # the gateway route carries the bare model id.
+  model="${model#openshell/}"
+  out="$(openshell inference get 2>/dev/null | sed -e 's/\x1b\[[0-9;]*m//g' || true)"
+  gw_model="$(printf '%s' "$out" | grep -E 'Model:' | head -1 | sed -e 's/^ *Model: *//' | sed -e 's/ *$//' || true)"
+  if [ -z "$gw_model" ]; then
+    return 0
+  fi
+  if [ "$model" != "$gw_model" ]; then
+    doctor_report WARN "model divergence: agent '$agent' pi-config default is '$model' but the gateway route rewrites to '$gw_model'"
+  else
+    doctor_report PASS "agent '$agent' and gateway model agree: $model"
+  fi
+}
+
+cmd_doctor() {
+  case "${1:-}" in
+    --help|-h) usage ;;
+  esac
+  cd "$ROOT"
+  echo "pis doctor"
+  echo "config: gateway=$(cfg_get PIS_GATEWAY_URL) provider=$(cfg_get PIS_INFERENCE_PROVIDER) model=$(cfg_get PIS_INFERENCE_MODEL) endpoint=$(resolve_model_endpoint) agent=$(cfg_get PIS_DEFAULT_AGENT)"
+  check_tools
+  check_gateway
+  check_submodule
+  check_gh
+  check_images
+  check_provider
+  check_inference
+  check_pins
+  check_model_divergence
+  if [ "$DOCTOR_FAILED" -eq 1 ]; then
+    echo "doctor: FAILURES (see fix lines above)"
+    return 1
+  fi
+  echo "doctor: all checks passed"
+  return 0
+}
+
+# ------------------------------------------------------------- smoke ---------
+
+cmd_smoke() {
+  local agent image name
+  agent="$(cfg_get PIS_DEFAULT_AGENT)"
+  image="$(agent_image "$agent")"
+  name="$(gen_sandbox_name smoke)"
+  echo "smoke: creating throwaway sandbox $name (image $image) ..."
+  openshell sandbox create --name "$name" --from "$image" --detach -- sleep infinity
+  # Global on purpose: the EXIT trap fires after this function's scope is gone.
+  SMOKE_DELETED=false
+  cleanup_smoke() {
+    if [ "$SMOKE_DELETED" != true ]; then
+      SMOKE_DELETED=true
+      openshell sandbox delete "$name" >/dev/null 2>&1 || true
+    fi
+  }
+  trap cleanup_smoke EXIT
+  echo "smoke: asking the model one word ..."
+  local answer
+  if answer="$(openshell sandbox exec -n "$name" -- bash -lc \
+      "curl -fsS https://inference.local/v1/chat/completions --json '{\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly one word: hi\"}],\"max_tokens\":16}'")"; then
+    printf '%s\n' "$answer"
+    echo "smoke: PASS — the full chain (gateway -> sandbox -> inference.local -> model) works"
+  else
+    trap - EXIT
+    cleanup_smoke
+    die "smoke: FAIL — the sandbox could not get a model answer (run: pis doctor)"
+  fi
+  cleanup_smoke
+  return 0
+}
+
+# ------------------------------------------------------------- build ---------
+
+cmd_build() {
+  local target="${1:-all}"
+  case "$target" in
+    --help|-h) usage ;;
+  esac
+  if [ "$target" = "all" ]; then
+    local failed=() agent
+    for agent in $(agent_dirs); do
+      validate_agent "$agent" >/dev/null || { failed+=("$agent (invalid manifest)"); continue; }
+      echo "==> building agent: $agent"
+      if ! (cd "$ROOT/agents/$agent" && ./build.sh); then
+        failed+=("$agent")
+      fi
+    done
+    if [ "${#failed[@]}" -gt 0 ]; then
+      echo "failed to build agents: ${failed[*]}" >&2
+      return 1
+    fi
+    echo "all agent images built"
+    return 0
+  fi
+  validate_agent "$target"
+  echo "==> building agent: $target"
+  (cd "$ROOT/agents/$target" && ./build.sh)
+}
+
+# ------------------------------------------------------------- run -----------
+
+run_cleanup() {
+  local status=$1 name=$2 created=$3
+  [ "$created" = true ] || return 0
+  if [ "$status" -ne 0 ]; then
+    echo >&2
+    echo "pi exited abnormally (status $status)." >&2
+    echo "Sandbox '$name' kept for inspection:" >&2
+    echo "  pis connect $name    # continue working" >&2
+    echo "  pis delete $name     # discard" >&2
+    return 0
+  fi
+  openshell sandbox delete "$name" >/dev/null 2>&1 || true
+}
+
+cmd_run() {
+  local agent="" dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --agent) agent="${2:-}"; shift 2 || true ;;
+      --agent=*) agent="${1#--agent=}"; shift ;;
+      --help|-h) usage ;;
+      -*) die "unknown run option: $1" ;;
+      *) dir="$1"; shift ;;
+    esac
+  done
+  dir="${dir:-$PWD}"
+  agent="${agent:-$(cfg_get PIS_DEFAULT_AGENT)}"
+  local image
+  image="$(agent_image "$agent")"
+
+  local PROJECT_DIR="$dir"
+  if [ ! -d "$PROJECT_DIR/.git" ]; then
+    echo "error: $PROJECT_DIR is not a git repository." >&2
+    echo "The sandbox workflow round-trips work via git (commit + push inside," >&2
+    echo "pull on the host). Initialize a repo or add a remote first." >&2
+    exit 1
+  fi
+  local PROJ
+  PROJ="$(basename "$PROJECT_DIR")"
+  # Global on purpose: the EXIT trap fires after this function's scope is gone.
+  NAME="$(gen_sandbox_name "$PROJECT_DIR")"
+
+  local GIT_NAME GIT_EMAIL
+  GIT_NAME="$(git -C "$PROJECT_DIR" config user.name 2>/dev/null || echo pi-sandbox)"
+  GIT_EMAIL="$(git -C "$PROJECT_DIR" config user.email 2>/dev/null || echo pi-sandbox@local)"
+
+  # Global on purpose: the EXIT trap fires after this function's scope is gone.
+  SANDBOX_CREATED=false
+  cleanup() { run_cleanup "$?" "$NAME" "$SANDBOX_CREATED"; }
+  trap cleanup EXIT
+
+  echo "Starting sandbox $NAME for $PROJ (agent: $agent) ..."
+  openshell sandbox create --name "$NAME" --from "$image" --detach \
+    --env GITHUB_TOKEN="$(gh auth token)" --no-credential-warnings \
+    -- sleep infinity
+  echo "Sandbox: $NAME"
+  SANDBOX_CREATED=true
+
+  # Upload the tree and .git as separate uploads (the uploader skips .git).
+  openshell sandbox upload "$NAME" "$PROJECT_DIR" /sandbox
+  openshell sandbox upload "$NAME" "$PROJECT_DIR/.git" "/sandbox/$PROJ"
+
+  local ORIGIN_URL ORIGIN_HTTPS REWRITE_ORIGIN
+  ORIGIN_URL="$(git -C "$PROJECT_DIR" remote get-url origin 2>/dev/null || true)"
+  ORIGIN_HTTPS="$(origin_https "$ORIGIN_URL")"
+  REWRITE_ORIGIN=""
+  if [ -n "$ORIGIN_URL" ] && [ -n "$ORIGIN_HTTPS" ] && [ "$ORIGIN_URL" != "$ORIGIN_HTTPS" ]; then
+    REWRITE_ORIGIN="git remote set-url origin '$ORIGIN_HTTPS'"
+  fi
+
+  local GIT_NAME_ESC GIT_EMAIL_ESC
+  GIT_NAME_ESC="$(printf '%s' "$GIT_NAME" | sed "s/'/'\\\\''/g")"
+  GIT_EMAIL_ESC="$(printf '%s' "$GIT_EMAIL" | sed "s/'/'\\\\''/g")"
+
+  local GIT_SETUP
+  GIT_SETUP="$(cat <<EOF
+set -e
+cd /sandbox/$PROJ
+git config user.name '$GIT_NAME_ESC'
+git config user.email '$GIT_EMAIL_ESC'
+git config credential.helper '!f() { echo username=x-access-token; echo \"password=\$GITHUB_TOKEN\"; }; f'
+$REWRITE_ORIGIN
+EOF
+)"
+  openshell sandbox exec -n "$NAME" -- bash -lc "$GIT_SETUP"
+
+  if [ -z "$ORIGIN_URL" ]; then
+    warn "no 'origin' remote — the agent cannot push, and the sandbox is deleted when pi exits. Work would be lost."
+  elif [ -n "$ORIGIN_HTTPS" ] && [ "$ORIGIN_URL" != "$ORIGIN_HTTPS" ]; then
+    echo "origin is $ORIGIN_URL (SSH, not pushable from the sandbox);"
+    echo "the sandbox copy pushes via $ORIGIN_HTTPS instead."
+  fi
+
+  local tty
+  if [ -t 0 ]; then
+    tty=(--tty)
+  else
+    tty=()
+  fi
+  echo "Running pi in the sandbox (project: /sandbox/$PROJ)."
+  echo "The agent can commit and push; exiting pi deletes the sandbox."
+  openshell sandbox exec -n "$NAME" ${tty[@]+"${tty[@]}"} -- bash -lc "cd /sandbox/$PROJ && exec pi"
+  echo "Done — sandbox deleted. Pull the agent's commits on the host:"
+  echo "  git -C \"$PROJECT_DIR\" pull"
+}
+
+# ---------------------------------------------------------- lifecycle --------
+
+cmd_list() {
+  case "${1:-}" in
+    --help|-h) usage ;;
+  esac
+  openshell sandbox list
+}
+
+cmd_connect() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: pis connect <name>"
+  openshell sandbox connect "$name"
+}
+
+cmd_delete() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: pis delete <name>"
+  openshell sandbox delete "$name"
+}
+
+cmd_prune() {
+  local dry_run=false
+  case "${1:-}" in
+    --dry-run|-n) dry_run=true ;;
+    --help|-h) usage ;;
+  esac
+  local names
+  names="$(openshell sandbox list -o json | python3 -c 'import json,sys; [print(x["name"]) for x in json.load(sys.stdin) if x.get("phase")=="Error"]' 2>/dev/null || true)"
+  if [ -z "$names" ]; then
+    echo "No sandboxes in Error phase. Nothing to do."
+    return 0
+  fi
+  echo "Sandbox(s) in Error phase:"
+  while IFS= read -r n; do
+    echo "  - $n"
+  done <<< "$names"
+  if $dry_run; then
+    echo "(dry run) Nothing deleted."
+    return 0
+  fi
+  while IFS= read -r n; do
+    echo "Deleting $n..."
+    openshell sandbox delete "$n"
+  done <<< "$names"
+  echo "Done."
+}
+
+cmd_scratch() {
+  local dir="${1:-$PWD}"
+  case "$dir" in
+    --help|-h) usage ;;
+  esac
+  # Legacy persistent named-sandbox workflow (non-git round-trips): one fixed
+  # sandbox "pi-scratch" that survives across sessions; the project is uploaded
+  # (without .git) to /sandbox/<basename>.
+  local NAME="pi-scratch"
+  local image
+  image="$(agent_image "$(cfg_get PIS_DEFAULT_AGENT)")"
+  local PROJECT_NAME
+  PROJECT_NAME="$(basename "$dir")"
+
+  local phase
+  phase="$(openshell sandbox get "$NAME" -o json 2>/dev/null | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+i = raw.find("{")
+if i < 0:
+    sys.exit(0)
+try:
+    print(json.loads(raw[i:]).get("phase", ""))
+except Exception:
+    pass
+' || true)"
+
+  case "$phase" in
+    "")
+      echo "Creating scratch sandbox $NAME ..."
+      openshell sandbox create --name "$NAME" --from "$image" --upload "$dir" --detach
+      echo "Done. Connect with: pis connect $NAME"
+      ;;
+    *Error*|*error*|*Failed*|*Crash*)
+      echo "Sandbox '$NAME' is in error state ('$phase'). Deleting and recreating..."
+      openshell sandbox delete "$NAME"
+      openshell sandbox create --name "$NAME" --from "$image" --upload "$dir" --detach
+      echo "Done. Connect with: pis connect $NAME"
+      ;;
+    *Ready*|*Running*|*ready*|*running*)
+      echo "Sandbox '$NAME' is already running ('$phase')."
+      if ask "Re-upload $dir into /sandbox/$PROJECT_NAME (overwrites sandbox copy)?" n; then
+        openshell sandbox upload "$NAME" "$dir" "/sandbox"
+      fi
+      if ask "Connect to it?" y; then
+        openshell sandbox connect "$NAME"
+      fi
+      ;;
+    *)
+      echo "Sandbox '$NAME' exists in state '$phase'."
+      if ask "Delete and recreate it?" y; then
+        openshell sandbox delete "$NAME"
+        openshell sandbox create --name "$NAME" --from "$image" --upload "$dir" --detach
+        echo "Done. Connect with: pis connect $NAME"
+      else
+        echo "Aborting."
+        return 0
+      fi
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------- agent ---------
+
+cmd_agent_list() {
+  case "${1:-}" in
+    list) : ;;
+    --help|-h) usage ;;
+    *) die "usage: pis agent list" ;;
+  esac
+  local agent image model desc built problem
+  printf '%-12s %-34s %-38s %-8s %s\n' NAME IMAGE MODEL STATUS DESCRIPTION
+  local rc=0
+  for agent in $(agent_dirs); do
+    if problem="$(validate_agent "$agent" 2>&1)"; then
+      image="$(manifest_get "$agent" image)"
+      model="$(manifest_get "$agent" default_model)"
+      desc="$(manifest_get "$agent" description)"
+      if image_built "$image"; then built="built"; else built="stale"; fi
+      printf '%-12s %-34s %-38s %-8s %s\n' "$agent" "$image" "$model" "$built" "$desc"
+    else
+      printf '%-12s %s\n' "$agent" "ERROR: $problem"
+      rc=1
+    fi
+  done
+  return $rc
+}
+
+# ----------------------------------------------------------- provider --------
+
+cmd_provider() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    create)
+      local url="" model="" name=""
+      local a
+      while [ $# -gt 0 ]; do
+        a="${1:-}"; shift || true
+        case "$a" in
+          --url) url="${1:-}"; shift || true ;;
+          --url=*) url="${a#--url=}" ;;
+          --model) model="${1:-}"; shift || true ;;
+          --model=*) model="${a#--model=}" ;;
+          --name) name="${1:-}"; shift || true ;;
+          --name=*) name="${a#--name=}" ;;
+          --help|-h) usage ;;
+          *) die "unknown provider create option: $a" ;;
+        esac
+      done
+      local prov endpoint
+      name="${name:-$(cfg_get PIS_INFERENCE_PROVIDER)}"
+      prov="$name"
+      url="${url:-$(resolve_model_endpoint)}"
+      cfg_set PIS_MODEL_ENDPOINT "$url"
+      echo "Creating/refreshing provider '$prov' -> $url"
+      if openshell provider get "$prov" >/dev/null 2>&1; then
+        openshell provider update "$prov" --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$url"
+      else
+        openshell provider create --name "$prov" --type openai \
+          --credential OPEN_AI_API_KEY=none --config "OPENAI_BASE_URL=$url"
+      fi
+      if [ -n "$model" ]; then
+        cfg_set PIS_INFERENCE_MODEL "$model"
+        cmd_inference_set --provider "$prov" --model "$model"
+      else
+        echo "Routing not set. Apply it with: pis inference set --provider $prov --model <model>"
+      fi
+      return 0
+      ;;
+    --help|-h) usage ;;
+    *) die "usage: pis provider create [--url <endpoint>] [--model <model>] [--name <provider>]" ;;
+  esac
+}
+
+# --------------------------------------------------------- inference ---------
+
+cmd_inference_set() {
+  local provider="" model="" timeout_s=""
+  local a
+  while [ $# -gt 0 ]; do
+    a="${1:-}"; shift || true
+    case "$a" in
+      --provider) provider="${1:-}"; shift || true ;;
+      --provider=*) provider="${a#--provider=}" ;;
+      --model) model="${1:-}"; shift || true ;;
+      --model=*) model="${a#--model=}" ;;
+      --timeout) timeout_s="${1:-}"; shift || true ;;
+      --timeout=*) timeout_s="${a#--timeout=}" ;;
+      --help|-h) usage ;;
+      *) die "unknown inference set option: $a" ;;
+    esac
+  done
+  local prov model_m
+  prov="${provider:-$(cfg_get PIS_INFERENCE_PROVIDER)}"
+  model_m="${model:-$(cfg_get PIS_INFERENCE_MODEL)}"
+  [ -n "$prov" ] || die "no provider (--provider or PIS_INFERENCE_PROVIDER)"
+  [ -n "$model_m" ] || die "no model (--model or PIS_INFERENCE_MODEL)"
+  timeout_s="${timeout_s:-$(cfg_get PIS_INFERENCE_TIMEOUT)}"
+  cfg_set PIS_INFERENCE_PROVIDER "$prov"
+  cfg_set PIS_INFERENCE_MODEL "$model_m"
+  cfg_set PIS_INFERENCE_TIMEOUT "$timeout_s"
+  echo "Routing inference to $prov / $model_m (timeout ${timeout_s}s) ..."
+  openshell inference set --provider "$prov" --model "$model_m" --timeout "$timeout_s"
+  return 0
+}
+
+cmd_inference() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    set) cmd_inference_set "$@" ;;
+    --help|-h) usage ;;
+    *) die "usage: pis inference set [--provider <p>] [--model <m>] [--timeout <s>]" ;;
+  esac
+}
+
+# ----------------------------------------------------------- profile ---------
+
+cmd_profile_list() {
+  local f
+  [ -d "$ROOT/provider-profiles" ] || { echo "(no provider-profiles directory)"; return 0; }
+  for f in "$ROOT"/provider-profiles/*.yaml; do
+    [ -f "$f" ] || continue
+    local id display
+    id="$(basename "$f" .yaml)"
+    display="$(grep -m1 '^display_name:' "$f" 2>/dev/null | sed 's/^display_name: *//' || true)"
+    echo "$id${display:+ — $display}"
+  done
+}
+
+cmd_profile_apply() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: pis profile apply <name>   (see: pis profile list)"
+  local file="$ROOT/provider-profiles/$name.yaml"
+  [ -f "$file" ] || die "no such profile: $file"
+  local token
+  if ! token="$(gh auth token 2>/dev/null)"; then
+    warn "gh not authenticated — skipped. Run: gh auth login && pis profile apply $name"
+    return 0
+  fi
+  echo "Linting $name ..."
+  openshell provider profile lint -f "$file"
+  echo "Importing $name ..."
+  openshell provider profile import -f "$file"
+  echo "Instantiating provider '$name' (token from gh login) ..."
+  if openshell provider get "$name" >/dev/null 2>&1; then
+    openshell provider update "$name" --credential "GITHUB_TOKEN=$token"
+  else
+    openshell provider create --name "$name" --type "$name" --credential "GITHUB_TOKEN=$token"
+  fi
+  return 0
+}
+
+cmd_profile() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    list) cmd_profile_list ;;
+    apply) cmd_profile_apply "$@" ;;
+    --help|-h) usage ;;
+    *) die "usage: pis profile list | pis profile apply <name>" ;;
+  esac
+}
+
+# --------------------------------------------------------- tools-check -------
+
+cmd_tools_check() {
+  # CI-facing: present-and-sufficient checks; missing tools are skipped (CI
+  # images only carry some of them). Doctor enforces presence locally.
+  local tool min v rc=0
+  while IFS='=' read -r tool min; do
+    case "$tool" in ''|'#'*) continue ;; esac
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "skip: $tool not installed"
+      continue
+    fi
+    v="$(tool_version "$tool")"
+    if [ -n "$v" ] && version_at_least "$v" "$min"; then
+      echo "ok: $tool $v (>= $min)"
+    else
+      echo "FAIL: $tool ${v:-?} below minimum $min" >&2
+      rc=1
+    fi
+  done < "$TOOLS_CONF"
+  return $rc
+}
+
+# -------------------------------------------------------------- dispatch -----
+
+main() {
+  load_config
+  local cmd="${1:-}"
+  if [ -z "$cmd" ]; then
+    # No args: run pi for the current project (today's `pis` behavior).
+    exec "$0" run "$PWD"
+  fi
+  case "$cmd" in
+    --agent|--agent=*)
+      exec "$0" run "$@"
+      ;;
+  esac
+  if [ -d "$cmd" ]; then
+    exec "$0" run "$@"
+  fi
+  shift
+  case "$cmd" in
+    setup) cmd_setup "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    smoke) cmd_smoke "$@" ;;
+    build) cmd_build "$@" ;;
+    run) cmd_run "$@" ;;
+    list) cmd_list "$@" ;;
+    connect) cmd_connect "$@" ;;
+    delete) cmd_delete "$@" ;;
+    prune) cmd_prune "$@" ;;
+    scratch) cmd_scratch "$@" ;;
+    agent) cmd_agent_list "$@" ;;
+    provider) cmd_provider "$@" ;;
+    inference) cmd_inference "$@" ;;
+    profile) cmd_profile "$@" ;;
+    tools-check) cmd_tools_check "$@" ;;
+    help|--help|-h) usage ;;
+    *)
+      echo "error: unknown command: $cmd" >&2
+      echo "usage: pis [run] <dir> | setup | doctor | ... (pis --help)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

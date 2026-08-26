@@ -1,0 +1,19 @@
+#!/bin/bash
+# Test stub for curl. Logs argv; responds with $PIS_STUB_DIR/curl.response
+# (default '{}') unless $PIS_STUB_DIR/curl.exit says otherwise.
+set -u
+log() {
+  local line="curl" a
+  for a in "$@"; do line="$line $(printf '%q' "$a")"; done
+  printf '%s\n' "$line" >> "$PIS_STUB_DIR/calls.log"
+}
+log "$@"
+if [ -f "$PIS_STUB_DIR/curl.exit" ]; then
+  exit "$(cat "$PIS_STUB_DIR/curl.exit")"
+fi
+if [ -f "$PIS_STUB_DIR/curl.response" ]; then
+  cat "$PIS_STUB_DIR/curl.response"
+else
+  echo '{}'
+fi
+exit 0

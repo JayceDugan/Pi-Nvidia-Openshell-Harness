@@ -1,0 +1,10 @@
+#!/bin/bash
+# Test stub for brew (services restart/start etc.). Always ok.
+set -u
+log() {
+  local line="brew" a
+  for a in "$@"; do line="$line $(printf '%q' "$a")"; done
+  printf '%s\n' "$line" >> "$PIS_STUB_DIR/calls.log"
+}
+log "$@"
+exit 0

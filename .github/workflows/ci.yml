@@ -1,0 +1,30 @@
+# Quality rails for the pis CLI: shellcheck, package pin drift, and the
+# stub-based test suite (tests/). All commands are read-only w.r.t. OpenShell
+# (the test stubs replace the openshell/docker/gh/pi/curl binaries).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cli-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Shellcheck
+        run: |
+          find . -path ./OpenShell -prune -o \( -name '*.sh' -o -name pis \) -print \
+            | sort \
+            | xargs shellcheck -S warning
+
+      - name: Package pin drift check
+        run: bash scripts/pin-drift.sh
+
+      - name: pis test suite
+        run: bash tests/run.sh

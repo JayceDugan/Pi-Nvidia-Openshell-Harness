@@ -40,10 +40,10 @@ cannot self-heal (see the guardrail in `pi-openshell-manage-packages`).
    grep -o 'npm:[a-z-]*@[0-9.]*' agents/base/pi-config/settings.json
    grep -o 'pi-[a-z-]*@[0-9.]*' agents/base/Dockerfile
    ```
-6. Rebuild and recreate the sandbox:
+6. Rebuild and run the end-to-end check:
    ```bash
-   ./build.sh
-   ./scripts/run_sandbox.sh
+   ./pis build all
+   ./pis smoke
    ```
 7. Verify inside the sandbox. Done when each updated package's baked
    `package.json` reports the new version and pi starts cleanly:

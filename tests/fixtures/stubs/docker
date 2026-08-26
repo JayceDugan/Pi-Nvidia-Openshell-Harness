@@ -1,0 +1,43 @@
+#!/bin/bash
+# Test stub for docker. Stateful: `build -t TAG` records the image so
+# `images -q TAG` reports it as present.
+set -u
+log() {
+  local line="docker" a
+  for a in "$@"; do line="$line $(printf '%q' "$a")"; done
+  printf '%s\n' "$line" >> "$PIS_STUB_DIR/calls.log"
+}
+log "$@"
+
+if [ "${1:-}" = "--version" ]; then echo "Docker version 99.0.0, build stub"; exit 0; fi
+
+case "${1:-}" in
+  build)
+    tag=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-t" ]; then tag="$a"; fi
+      prev="$a"
+    done
+    if [ -n "$tag" ]; then
+      touch "$PIS_STUB_DIR/docker.image.$(printf '%s' "$tag" | tr '[:upper:]' '[:lower:]' | tr '/:' '__')"
+    fi
+    if [ -f "$PIS_STUB_DIR/docker.build.exit" ]; then
+      exit "$(cat "$PIS_STUB_DIR/docker.build.exit")"
+    fi
+    echo "Successfully built image"; exit 0 ;;
+  images)
+    tag=""
+    for a in "$@"; do
+      case "$a" in
+        -q) ;;
+        -*) ;;
+        *) tag="$a" ;;
+      esac
+    done
+    if [ -n "$tag" ] && [ -f "$PIS_STUB_DIR/docker.image.$(printf '%s' "$tag" | tr '[:upper:]' '[:lower:]' | tr '/:' '__')" ]; then
+      echo "ref:1"
+    fi
+    exit 0 ;;
+esac
+exit 0
